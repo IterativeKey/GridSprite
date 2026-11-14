@@ -119,6 +119,9 @@ for (const f of expFiles){
     check("clean", eqJson(c.mapping.flat(), exp.cleaned), firstDiff(c.mapping.flat(), exp.cleaned));
     check("cleanReport", eqJson(c.report, exp.cleanReport),
       `${JSON.stringify(c.report)} vs ${JSON.stringify(exp.cleanReport)}`);
+    const p = GS.cleanCells(res.palette, res.mapping, exp.transparent, { punchBg: true });
+    check("clean + punch", eqJson(p.mapping.flat(), exp.punched) &&
+          eqJson(p.report, exp.punchReport), firstDiff(p.mapping.flat(), exp.punched));
     const flat = Int32Array.from(res.mapping.flat());
     const pal = Uint8Array.from(res.palette.flatMap(h => GS.unhex(h)));
     const d = GS.despeckle(flat, res.nrows, res.ncols, 3,

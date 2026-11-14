@@ -51,9 +51,9 @@ The API listens on localhost only. To use it from other devices on your network,
 
 ```bash
 .venv/bin/python tools/test_recovery.py
-# → 53/53 checks passed
+# → 55/55 checks passed
 .venv/bin/python tools/validate_static.py && node tools/validate_static.mjs
-# → 543/543 checks passed — equivalence verified
+# → 562/562 checks passed — equivalence verified
 ```
 
 `test_recovery.py` checks results against ground truth: synthetic sprites with a known grid, damaged the way real inputs are (blur, JPEG, noise, an offset canvas, a non-integer cell size, real alpha), must come back with the right cells; the samples must come back 64×64; the cleanup passes must fix planted defects and keep planted details. `validate_static.*` then checks that the JavaScript port gives the same results as the Python pipeline on the samples and on generated fixtures.

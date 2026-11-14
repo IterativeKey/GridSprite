@@ -764,13 +764,14 @@ def clean(mapping, palette, bg_idx=None, keep_bg=False, speck=3, gap=2, pinhole=
               the halo anti-aliasing leaves. Filled with the surrounding
               color, or emptied where they stick out.
     pinholes: enclosed empty regions of at most `pinhole` cells are filled
-              with the surrounding color.
+              with the surrounding color. A hole punch_bg made stays empty.
     orphans:  single cells whose color no neighbor shares, where at least
               ORPHAN_VOTES of the 8 neighbors share one color within
               orphan_tol (RGB distance), take that color. Distinct details
               (eye highlights) are further away and stay.
     punch_bg: enclosed regions of the background color are emptied too
               (see-through gaps between limbs), before the other passes.
+              They were emptied on purpose, so no later pass fills them.
     Each of speck, fringe, pinhole and orphan_tol is off at 0."""
     H, W = mapping.shape
     before = mapping.copy()
@@ -780,9 +781,11 @@ def clean(mapping, palette, bg_idx=None, keep_bg=False, speck=3, gap=2, pinhole=
         m[mask] = CLEAR
     rep = {"specks": 0, "speck_cells": 0, "fringe": 0, "fringe_cells": 0,
            "pinholes": 0, "orphans": 0, "punched": 0}
+    punched = np.zeros(m.shape, dtype=bool)
     if punch_bg and bg_idx is not None:
-        rep["punched"] = int((m == bg_idx).sum())
-        m[m == bg_idx] = CLEAR
+        punched = m == bg_idx
+        rep["punched"] = int(punched.sum())
+        m[punched] = CLEAR
     bg = palette[bg_idx] if bg_idx is not None else None
 
     def bg_like(idx):
@@ -860,7 +863,7 @@ def clean(mapping, palette, bg_idx=None, keep_bg=False, speck=3, gap=2, pinhole=
     if pinhole > 0:
         for comp in components(m < 0, N4):
             if len(comp) > pinhole or any(
-                    y in (0, H - 1) or x in (0, W - 1) for y, x in comp):
+                    y in (0, H - 1) or x in (0, W - 1) or punched[y, x] for y, x in comp):
                 continue
             fills = [majority(m, y, x)[0] for y, x in comp]
             for (y, x), idx in zip(comp, fills):

@@ -777,8 +777,9 @@ function clean(mapping, nrows, ncols, palette, opts){
   if (mask) for (let i = 0; i < N; i++) if (mask[i]) m[i] = CLEAR;
   const rep = { specks: 0, speck_cells: 0, fringe: 0, fringe_cells: 0,
                 pinholes: 0, orphans: 0, punched: 0 };
+  const punched = new Uint8Array(N);          // emptied on purpose: never refilled
   if (o.punchBg && bgIdx !== null){
-    for (let i = 0; i < N; i++) if (m[i] === bgIdx){ m[i] = CLEAR; rep.punched++; }
+    for (let i = 0; i < N; i++) if (m[i] === bgIdx){ m[i] = CLEAR; punched[i] = 1; rep.punched++; }
   }
   const onBorder = i => {
     const y = Math.floor(i / ncols), x = i % ncols;
@@ -867,7 +868,7 @@ function clean(mapping, nrows, ncols, palette, opts){
 
   if (o.pinhole > 0){
     for (const comp of components(i => m[i] < 0, nrows, ncols, N4)){
-      if (comp.length > o.pinhole || comp.some(onBorder)) continue;
+      if (comp.length > o.pinhole || comp.some(i => onBorder(i) || punched[i])) continue;
       const fills = comp.map(i => majority(m, nrows, ncols, i)[0]);
       comp.forEach((i, k) => { if (fills[k] !== null) m[i] = fills[k]; });
       rep.pinholes++;

@@ -198,7 +198,8 @@ def cleanup():
     m[7:17, 7:17] = 2
     m[10, 10] = 3                     # near-shade orphan       -> recolored
     m[13, 13] = 4                     # cyan glint (a detail)   -> kept
-    m[12, 9] = 0                      # pinhole of background   -> see punch_bg
+    m[12, 9] = 0                      # enclosed background     -> see punch_bg
+    m[15, 15] = gs.CLEAR              # pinhole                 -> filled
     m[2, 2] = 2                       # stray speck far away    -> removed
     m[5, 12] = 5                      # halo cell on the edge   -> removed
     for i in range(5):                # one-cell diagonal line  -> kept by despeckle
@@ -213,9 +214,13 @@ def cleanup():
     check("diagonal line kept by clean", all(a[19 + i, 1 + i] == 1 for i in range(5)))
     check("enclosed background cell untouched without punch_bg", a[12, 9] == 0)
 
+    check("pinhole filled", a[15, 15] == 2)
+
     b = m.copy()
     gs.clean(b, pal, bg_idx=0, punch_bg=True, pinhole=2)
-    check("punch_bg + pinhole fills the enclosed background cell", b[12, 9] == 2)
+    check("punch_bg clears the enclosed background cell and it stays clear",
+          b[12, 9] == gs.CLEAR)
+    check("punch_bg still fills an ordinary pinhole", b[15, 15] == 2)
 
     c = m.copy()
     gs.clean(c, pal, bg_idx=0, keep_bg=True)

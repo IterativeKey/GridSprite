@@ -72,6 +72,8 @@ def dump(base, img_u8, outdir):
     # cleanup, despeckle and palette reduction on the same result
     cleaned = mapping.copy()
     report = gs.clean(cleaned, palette, bg_idx=transparent)
+    punched = mapping.copy()
+    punch_report = gs.clean(punched, palette, bg_idx=transparent, punch_bg=True)
     despeckled = mapping.copy()
     gs.despeckle(despeckled, 3, palette=palette, tol=60.0,
                  skip_idx=(transparent,) if transparent is not None else ())
@@ -81,6 +83,8 @@ def dump(base, img_u8, outdir):
         "conf": float(grid.conf),
         "cleaned": [int(v) for v in cleaned.ravel()],
         "cleanReport": report,
+        "punched": [int(v) for v in punched.ravel()],
+        "punchReport": punch_report,
         "despeckled": [int(v) for v in despeckled.ravel()],
         "reducedPalette": [gs.hexc(v) for v in red_pal],
         "reducedMapping": [int(v) for v in red_map.ravel()],

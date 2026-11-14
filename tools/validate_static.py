@@ -2,8 +2,9 @@
 """tools/validate_static.py — dump reference outputs of gridsprite.py for the
 JS-port equivalence check (run tools/validate_static.mjs afterwards).
 
-Writes to <outdir>/ for every sample_*.png, and for generated clean pixel
-art (read exactly, with transparent cells):
+Writes to <outdir>/ for every sample_*.png, for generated clean pixel art
+(read exactly, with transparent cells) and for damaged synthetic sprites
+(blur, JPEG, noise, a non-integer cell size, real alpha):
     <base>.raw          raw RGBA uint8 bytes (the decoder-independent input)
     <base>.expected.json  reference derived values incl. SVG text and RGBA
 """
@@ -18,7 +19,10 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gridsprite as gs
+import test_recovery as tr
+from PIL import ImageFilter
 
 
 def pixel_art(block):
@@ -55,7 +59,6 @@ def dump(base, img_u8, outdir):
     rgba = gs.colored_rgba(palette, mapping, bg_mask)
     H, W = img.shape[0], img.shape[1]
     preview = np.asarray(Image.fromarray(rgba).resize((W, H), Image.NEAREST))
-    _, pal_json_path, pal_txt_path = ("", "j", "t"), ("", "", ""), ("", "", "")
     pjson = os.path.join(outdir, base + ".palette.json")
     ptxt = os.path.join(outdir, base + ".palette.txt")
     gs.write_palette(pjson, ptxt, palette, mapping, transparent)
@@ -66,7 +69,21 @@ def dump(base, img_u8, outdir):
     os.remove(pjson)
     os.remove(ptxt)
 
+    # cleanup, despeckle and palette reduction on the same result
+    cleaned = mapping.copy()
+    report = gs.clean(cleaned, palette, bg_idx=transparent)
+    despeckled = mapping.copy()
+    gs.despeckle(despeckled, 3, palette=palette, tol=60.0,
+                 skip_idx=(transparent,) if transparent is not None else ())
+    red_pal, red_map, _ = gs.reduce_palette(palette, mapping, 6)
+
     data = {
+        "conf": float(grid.conf),
+        "cleaned": [int(v) for v in cleaned.ravel()],
+        "cleanReport": report,
+        "despeckled": [int(v) for v in despeckled.ravel()],
+        "reducedPalette": [gs.hexc(v) for v in red_pal],
+        "reducedMapping": [int(v) for v in red_map.ravel()],
         "name": base + ".png",
         "W": int(W), "H": int(H),
         "sx": float(grid.sx), "sy": float(grid.sy),
@@ -106,12 +123,27 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     root = os.path.dirname(here)
     files = sorted(glob.glob(os.path.join(root, "sample_*.png")))
-    print(f"Reference dump for {len(files)} samples + 2 pixel-art fixtures -> {outdir}")
+    print(f"Reference dump for {len(files)} samples + generated fixtures -> {outdir}")
     for p in files:
         dump(os.path.splitext(os.path.basename(p))[0],
              np.asarray(Image.open(p).convert("RGBA")), outdir)
     dump("pixel_art_native", pixel_art(1), outdir)
     dump("pixel_art_x7", pixel_art(7), outdir)
+    for seed in (1, 2):
+        t = tr.sprite(seed)
+        soft = tr.upscale(t, 16).filter(ImageFilter.GaussianBlur(1.5))
+        dump(f"synthetic{seed}_blur", tr.rgba_of(soft), outdir)
+        dump(f"synthetic{seed}_jpeg", tr.rgba_of(tr.jpeg(soft, 50)), outdir)
+        dump(f"synthetic{seed}_noise", tr.rgba_of(tr.noisy(tr.upscale(t, 16), 8.0)), outdir)
+        dump(f"synthetic{seed}_x12_5", tr.rgba_of(
+            tr.upscale(t, 12.5).filter(ImageFilter.GaussianBlur(1.5))), outdir)
+        dump(f"synthetic{seed}_offset", tr.rgba_of(
+            tr.on_canvas(tr.upscale(t, 16, Image.BICUBIC), 5, 11, 16)), outdir)
+    t = tr.sprite(4)
+    big = np.asarray(tr.upscale(t, 16))
+    alpha = np.where((big == tr.BG).all(axis=2), 0, 255).astype(np.uint8)
+    dump("synthetic_alpha", np.asarray(Image.fromarray(np.dstack([big, alpha]))
+                                       .filter(ImageFilter.GaussianBlur(1.2))), outdir)
     print("done")
 
 

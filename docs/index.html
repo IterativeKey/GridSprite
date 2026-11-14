@@ -535,7 +535,7 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
         <ol class="steps">
           <li><span><b>Add</b>&nbsp;— drop, or click <b>Files</b> to browse.</span></li>
           <li><span><b>Review</b>&nbsp;— select a file; check the detected grid &amp; palette.</span></li>
-          <li><span><b>Edit</b>&nbsp;— recolor globally or by region, or draw: brush, fill, erase, pick.</span></li>
+          <li><span><b>Edit</b>&nbsp;— clean up specks and halo in one click, recolor globally or by region, or draw: brush, fill, erase, pick.</span></li>
           <li><span><b>Export</b>&nbsp;— download crisp SVG + PNG + palette (individually or as one ZIP).</span></li>
         </ol>
       </div>
@@ -579,6 +579,28 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
         <input type="color" class="colorwell" id="custom" value="#7e8c54" aria-label="Custom color">
         <button class="btn" id="applyCustom" type="button">Apply to affected</button>
         <button class="btn" id="clearSel" type="button" title="Make the selected cells transparent (Delete)">Make transparent</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Cleanup</h2>
+      <p class="muted-note">Removes stray specks and background halo, fills pinholes and fixes off-shade cells. Changed cells flash; Undo reverts.</p>
+      <div class="row">
+        <button class="btn" id="cleanBtn" type="button">Clean up</button>
+        <label title="Also make enclosed areas of the background color transparent (gaps between limbs). Leave off when that color is part of the art: eyes, highlights, white fur."><input type="checkbox" id="punchBg"> Clear enclosed background</label>
+      </div>
+      <div class="row">
+        <label for="maxColors">Reduce to</label>
+        <select class="select" id="maxColors">
+          <option value="4">4</option>
+          <option value="8">8</option>
+          <option value="12">12</option>
+          <option value="16" selected>16</option>
+          <option value="24">24</option>
+          <option value="32">32</option>
+        </select>
+        <span class="muted-note">colors</span>
+        <button class="btn" id="reduceBtn" type="button">Merge closest</button>
       </div>
     </section>
 

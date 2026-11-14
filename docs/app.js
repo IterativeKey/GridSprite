@@ -28,6 +28,7 @@ let view = {scale: 8, zoom: 0};          // zoom indexes ZOOMS
 let hoverPos = null;              // [y, x] under cursor (brush shimmer)
 let shimmerRAF = 0;
 let fillPreview = null;           // {key, cells} region under the cursor in fill mode
+let flash = null;                 // {cells, until}: cells a cleanup just changed
 
 const modeTips = {
   global: "<b>Global</b> — click a palette color to shimmer-preview every cell it would change, then click another color, a preset or <b>Apply to affected</b> to recolor the group. Drag the canvas to pan.",
@@ -147,13 +148,19 @@ function openSession(sid){
     f.classList.toggle("sel", f.dataset.sid === sid));
   $("empty").style.display = "none";
   $("editor").hidden = false;
+  flash = null;
+  syncBgToggle();
+  renderCanvas(); renderPalette(); updateStats(); updateUndoBtn();
+  canvasScroll.scrollLeft = 0; canvasScroll.scrollTop = 0;
+}
+
+function syncBgToggle(){
+  const s = sessions[current];
   const bg = $("bgchk");
   bg.disabled = !(s.transparent !== null && s.transparent !== undefined);
   bg.checked = !!s.transparentOn;
   $("bghint").textContent = bg.disabled
     ? "no dominant border color detected" : "";
-  renderCanvas(); renderPalette(); updateStats(); updateUndoBtn();
-  canvasScroll.scrollLeft = 0; canvasScroll.scrollTop = 0;
 }
 
 function sessionDims(s){ return `${s.ncols}×${s.nrows}`; }
@@ -180,7 +187,10 @@ function updateStats(){
   $("stats").textContent =
     `${s.sourceW}×${s.sourceH} source · grid ${sessionDims(s)}` +
     ` (${s.cellW}×${s.cellH}px cells) · ${s.palette.length} colors` +
-    ` · align ±${s.alignment[0]}/${s.alignment[1]}px · RMSE ${s.rmse}`;
+    ` · align ±${s.alignment[0]}/${s.alignment[1]}px · RMSE ${s.rmse}` +
+    // sessions saved before grid confidence existed have none
+    (s.conf !== undefined && s.conf < 0.8
+      ? ` · low grid confidence (${s.conf}): check the cells line up` : "");
 }
 
 function updateUndoBtn(){ $("undo").disabled = !undoStack.length || !current; }
@@ -283,10 +293,66 @@ function colorName(i){
   return i === CLEAR_CELL ? "transparent" : sessions[current].palette[i];
 }
 
+/* --------------------------------------------------------------- cleanup */
+/* Both act on the open file as an ordinary, undoable edit, so the result is
+   on screen before anything is exported. */
+
+function hasBackground(s){ return s.transparent !== null && s.transparent !== undefined; }
+
+$("cleanBtn").onclick = () => {
+  if (!current) { toast("Open a file first"); return; }
+  const s = sessions[current];
+  const res = GridSprite.cleanCells(s.palette, s.mapping,
+    hasBackground(s) ? s.transparent : null,
+    { keepBg: !s.transparentOn, punchBg: $("punchBg").checked });
+  const r = res.report;
+  if (!r.changed) { toast("Nothing to clean up"); return; }
+  const cells = new Set();
+  for (let y = 0; y < s.nrows; y++)
+    for (let x = 0; x < s.ncols; x++)
+      if (res.mapping[y][x] !== s.mapping[y][x]) cells.add(y + "," + x);
+  snapshot();
+  s.mapping = res.mapping;
+  s.edited = true;
+  selection.clear(); selColor = -1;
+  sessionChanged(current);
+  flash = { cells, until: performance.now() + 2500 };   // show what changed
+  renderCanvas(); renderPalette(); updateShimmer();
+  const parts = [[r.specks, "speck"], [r.fringe, "halo blob"], [r.pinholes, "pinhole"],
+                 [r.orphans, "off-shade cell"], [r.punched, "enclosed background cell"]]
+    .filter(([n]) => n).map(([n, what]) => `${n} ${what}${n > 1 ? "s" : ""}`);
+  toast(`Cleaned ${parts.join(", ")} (${r.changed} cell${r.changed > 1 ? "s" : ""} changed)`, 4200);
+};
+
+$("reduceBtn").onclick = () => {
+  if (!current) { toast("Open a file first"); return; }
+  const s = sessions[current];
+  const max = Number($("maxColors").value);
+  const used = new Set(s.mapping.flat().filter(v => v !== CLEAR_CELL)).size;
+  if (used <= max) { toast(`Already ${used} color${used === 1 ? "" : "s"} in use`); return; }
+  const res = GridSprite.reduceColors(s.palette, s.mapping, max);
+  snapshot();
+  s.palette = res.palette;
+  s.mapping = res.mapping;
+  if (hasBackground(s)) s.transparent = res.remap[s.transparent] >= 0 ? res.remap[s.transparent] : null;
+  if (!hasBackground(s)) s.transparentOn = false;
+  if (brushColor !== null) brushColor = res.remap[brushColor] >= 0 ? res.remap[brushColor] : null;
+  s.edited = true;
+  selection.clear(); selColor = -1; flash = null;
+  sessionChanged(current);
+  syncBgToggle();
+  renderCanvas(); renderPalette(); updateStats();
+  toast(`Merged ${used} colors into ${res.palette.length}`);
+};
+
 /* --------------------------------------------------------------- shimmer */
 
 function affectedCells(){
   if (!current) return null;
+  if (flash){
+    if (performance.now() < flash.until) return flash.cells;
+    flash = null;
+  }
   const s = sessions[current];
   const out = new Set();
   if (hasSelection()){
@@ -368,7 +434,8 @@ function renderPalette(){
 function snapshot(){
   const s = sessions[current];
   undoStack.push({mapping: JSON.parse(JSON.stringify(s.mapping)),
-                  palette: [...s.palette]});
+                  palette: [...s.palette],
+                  transparent: s.transparent, transparentOn: s.transparentOn});
   if (undoStack.length > 100) undoStack.shift();
   updateUndoBtn();
 }
@@ -377,10 +444,14 @@ function undo(){
   if (!undoStack.length || !current) return;
   const s = sessions[current];
   const st = undoStack.pop();
-  sessions[current] = {...s, mapping: st.mapping, palette: st.palette, edited: true};
-  selection.clear(); selColor = -1;
+  sessions[current] = {...s, mapping: st.mapping, palette: st.palette,
+                       transparent: st.transparent, transparentOn: st.transparentOn,
+                       edited: true};
+  selection.clear(); selColor = -1; flash = null;
+  if (brushColor !== null && brushColor >= st.palette.length) brushColor = null;
   sessionChanged(current);
-  renderCanvas(); renderPalette(); updateUndoBtn();
+  syncBgToggle();
+  renderCanvas(); renderPalette(); updateStats(); updateUndoBtn();
 }
 
 function paletteClick(i){

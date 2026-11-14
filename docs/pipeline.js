@@ -1,26 +1,49 @@
 /* pipeline.js — static, in-browser port of gridsprite.py (GitHub Pages).
  *
  * Faithful 1:1 translation of the numpy pipeline: grid detection,
- * rectification, palette quantization, background flood fill, despeckle,
- * maximal-rectangle meshing, SVG generation. Validated bit-for-bit
- * against the Python implementation on the repo's sample images
- * (see tools/validate_static.py + tools/validate_static.mjs).
+ * rectification, palette quantization, background flood fill, cleanup,
+ * maximal-rectangle meshing, SVG generation. Validated against the Python
+ * implementation on the repo's sample images and generated fixtures
+ * (see tools/validate_static.py + tools/validate_static.mjs). The comments
+ * here only cover what differs from gridsprite.py; the reasoning behind each
+ * step is documented there.
  *
  * Image input: { width, height, data } with data = Uint8ClampedArray RGBA
  * (4 bytes per pixel, row-major), matching PIL's Image.convert("RGBA").
- * Clean pixel art is read exactly (exactGrid); everything else goes through
- * detection on the RGB channels. Mapping value CLEAR (-1) is a transparent
- * cell.
+ * A mapping is an Int32Array of palette indices, row-major; CLEAR (-1) is a
+ * transparent cell. A palette is a Uint8Array of r, g, b triples.
  *
  * Runs both in the browser (window.GridSprite) and under node
  * (module.exports) for validation.
  */
 "use strict";
 
-const SEARCH_STEP = 0.05;   // candidate cell sizes, px
-const ALIGN_TOL = 0.25;     // peak may sit at most 0.25*step from a grid line
+const ALIGN_TOL = 0.25;
+const SMOOTH = [1, 8, 28, 56, 70, 56, 28, 8, 1];
+const FREQ_STEP = 0.1;
+const FIT_SHARE = 0.9;
+const PEAK_SHARE = 0.08;
+const MIN_PEAKS = 6;
+const MIN_SCORE = 0.65;
+const SNAP_PX = 0.5;
+const SNAP_CELL = 0.06;
+const SMEAR_CONF = 0.9;
+const SMEAR_FLAT = 0.35;
+const ALPHA_CUT = 128;
+const MODE_SHARE = 0.5;
+const CELL_TOL = 40;
+const LAB_SCALE = 400.0;
+const RARE_REACH = 2.0;
+const BG_SHARE = 0.3;
 const CLEAR = -1;           // mapping value of a transparent cell
 const MAX_EXACT_COLORS = 256;
+const N4 = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+const N8 = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
+const CLEAN_DEFAULTS = { speck: 3, gap: 2, pinhole: 2, fringe: 3, orphanTol: 40, punchBg: false };
+const BG_LIKE = 40;
+const BLOB_TOL = 40;
+const HALO_TOL = 90;
+const ORPHAN_VOTES = 5;
 
 /* ------------------------------------------------------------- math utils */
 
@@ -33,47 +56,19 @@ function rint(x){
   return (f % 2 === 0) ? f : f + 1;
 }
 
-function roundHalfEven(x){
-  const f = Math.floor(x);
-  const d = x - f;
-  if (d < 0.5) return f;
-  if (d > 0.5) return f + 1;
-  return (f % 2 === 0) ? f : f + 1;
-}
-
-function clamp(v, lo, hi){ return v < lo ? lo : v > hi ? hi : v; }
-
-/* np.percentile(profile, pct) with the default 'linear' interpolation. */
+/* linear-interpolated percentile of an ascending array */
 function percentile(sorted, pct){
   const n = sorted.length;
-  if (n === 1) return sorted[0];
   const h = (n - 1) * (pct / 100);
   const lo = Math.floor(h);
-  const frac = h - lo;
   const hi = Math.min(lo + 1, n - 1);
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * frac;
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (h - lo);
 }
 
 function median(sorted){
   const n = sorted.length;
   if (n % 2 === 1) return sorted[(n - 1) / 2];
   return (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
-}
-
-/* np.convolve(g, k, mode="same"): output length = g.length, window centered. */
-function convolveSame(g, k){
-  const n = g.length, m = k.length;
-  const off = (m - 1) >> 1;                 // 4 for a length-9 kernel
-  const out = new Float64Array(n);
-  for (let i = 0; i < n; i++){
-    let s = 0;
-    for (let j = 0; j < m; j++){
-      const gi = i + off - j;
-      if (gi >= 0 && gi < n) s += g[gi] * k[j];
-    }
-    out[i] = s;
-  }
-  return out;
 }
 
 /* ------------------------------------------------------------------ colors */
@@ -96,141 +91,200 @@ function fmt(v){
   return s;
 }
 
-/* ------------------------------------------------------------ grid metrics */
+/* ------------------------------------------------------------ grid setup */
 
-function edgeProfile(img, axis){
-  // img: {height H, width W, data Uint8Array RGB}
-  const H = img.height, W = img.width, d = img.data;
-  let xlen, ylen;
-  if (axis === 1){
-    // vertical boundaries: |diff along x| per row, summed over rows -> len W-1
-    xlen = W - 1; ylen = H;
-  } else {
-    // horizontal boundaries: |diff along y| per column, summed over cols
-    xlen = W; ylen = H - 1;
+function edgeProfile(image, axis){
+  const H = image.height, W = image.width, d = image.data;
+  const v = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++){
+    v[i] = d[i*4+3] * (d[i*4] + d[i*4+1] + d[i*4+2] + 765);
   }
-  const g = new Float64Array(axis === 1 ? xlen : ylen);
+  const n = axis === 1 ? W - 1 : H - 1;
+  const g = new Float64Array(n);
   if (axis === 1){
-    for (let y = 0; y < ylen; y++){
-      const row = y * W * 3;
-      for (let x = 0; x < xlen; x++){
-        const a = row + x * 3, b = a + 3;
-        const la = (d[a] + d[a+1] + d[a+2]) / 3;
-        const lb = (d[b] + d[b+1] + d[b+2]) / 3;
-        g[x] += Math.abs(la - lb);
-      }
+    for (let y = 0; y < H; y++){
+      for (let x = 0; x < n; x++) g[x] += Math.abs(v[y * W + x + 1] - v[y * W + x]);
     }
   } else {
-    // horizontal boundaries: per row-boundary |diff| summed over columns
-    // (np.diff(lum, axis=0).sum(axis=1)) -> length H-1, entry per row boundary
-    for (let y = 0; y < ylen; y++){
-      const a = y * W * 3, b = a + W * 3;
+    for (let y = 0; y < n; y++){
       let s = 0;
-      for (let x = 0; x < xlen; x++){
-        const p = a + x * 3, q = b + x * 3;
-        const la = (d[p] + d[p+1] + d[p+2]) / 3;
-        const lb = (d[q] + d[q+1] + d[q+2]) / 3;
-        s += Math.abs(la - lb);
-      }
+      for (let x = 0; x < W; x++) s += Math.abs(v[(y + 1) * W + x] - v[y * W + x]);
       g[y] = s;
     }
   }
-  // matches np.diff(img.mean(axis=2), axis).sum(order): per-pixel mean of
-  // channels first (rounded), then |diff|, then ascending accumulation.
-  // gaussian smoothing kernel k = exp(-0.5*((i-4)/2)^2), normalized
-  const k = new Float64Array(9);
-  let ks = 0;
-  for (let i = 0; i < 9; i++){
-    const v = Math.exp(-0.5 * ((i - 4) / 2.0) ** 2);
-    k[i] = v; ks += v;
+  // integer kernel on integer sums: exact, whatever the order of additions
+  const out = new Float64Array(n);
+  for (let i = 0; i < n; i++){
+    let s = 0;
+    for (let j = 0; j < 9; j++){
+      const gi = i + j - 4;
+      if (gi >= 0 && gi < n) s += SMOOTH[j] * g[gi];
+    }
+    out[i] = s;
   }
-  for (let i = 0; i < 9; i++) k[i] /= ks;
-  return convolveSame(g, k);
+  return out;
 }
 
-function findStrongPeaks(profile, pct){
-  if (pct === undefined) pct = 90.0;
+function findStrongPeaks(profile){
   const sorted = Float64Array.from(profile).sort();
-  const thr = percentile(sorted, pct);
-  const n = profile.length;
-  const peaks = [];
-  for (let i = 2; i < n - 2; i++){
-    if (profile[i] >= thr && profile[i] > profile[i-1] && profile[i] >= profile[i+1])
-      peaks.push(i);
+  const floor = percentile(sorted, 50.0);
+  const thr = floor + PEAK_SHARE * (sorted[sorted.length - 1] - floor);
+  const pos = [], amps = [];
+  for (let i = 2; i < profile.length - 2; i++){
+    if (profile[i] > floor && profile[i] >= thr &&
+        profile[i] > profile[i-1] && profile[i] >= profile[i+1]){
+      pos.push(i + 1.0);
+      amps.push(Math.sqrt(profile[i] - floor));
+    }
   }
-  return peaks;
+  return { pos, amps };
 }
 
-function circularPhase(amps, peaks, step){
-  let S = 0, C = 0;
-  for (let i = 0; i < peaks.length; i++){
-    const ang = 2 * Math.PI * peaks[i] / step;
-    S += amps[i] * Math.sin(ang);
-    C += amps[i] * Math.cos(ang);
+function spectrum(pos, amps, minScale, maxScale, span){
+  const df = FREQ_STEP / span;
+  const f0 = 1.0 / maxScale;
+  const n = Math.floor((1.0 / minScale - f0) / df + 1e-9) + 1;
+  let total = 0;
+  for (const a of amps) total += a;
+  const score = new Float64Array(n);
+  for (let i = 0; i < n; i++){
+    const tf = 2 * Math.PI * (f0 + df * i);
+    let c = 0, s = 0;
+    for (let k = 0; k < pos.length; k++){
+      const ang = tf * pos[k];
+      c += amps[k] * Math.cos(ang);
+      s += amps[k] * Math.sin(ang);
+    }
+    score[i] = Math.hypot(c, s) / total;
   }
-  let ph = Math.atan2(S, C) * step / (2 * Math.PI);
-  ph = ph % step;
+  return { score, f0, df };
+}
+
+function maxOf(arr, lo, hi){
+  let m = -Infinity;
+  for (let i = lo; i < hi; i++) if (arr[i] > m) m = arr[i];
+  return m;
+}
+
+function pickPeriod(score){
+  const n = score.length;
+  const best = maxOf(score, 0, n);
+  if (best < MIN_SCORE)
+    throw new Error("no common grid phase fits the strong edges; " +
+                    "the image may mix resolutions or be floating art");
+  for (let i = 0; i < n; i++){
+    if (score[i] >= FIT_SHARE * best &&
+        (i === 0 || score[i] >= score[i-1]) &&
+        (i === n - 1 || score[i] > score[i+1])) return i;
+  }
+  let arg = 0;
+  for (let i = 1; i < n; i++) if (score[i] > score[arg]) arg = i;
+  return arg;
+}
+
+function periodFits(ax, step){
+  const n = ax.score.length;
+  const i = rint((1.0 / step - ax.f0) / ax.df);
+  const lo = Math.max(0, i - 2), hi = Math.min(n, i + 3);
+  return lo < hi && maxOf(ax.score, lo, hi) >= FIT_SHARE * maxOf(ax.score, 0, n);
+}
+
+function circularPhase(amps, pos, step){
+  let s = 0, c = 0;
+  for (let i = 0; i < pos.length; i++){
+    const ang = 2 * Math.PI * pos[i] / step;
+    s += amps[i] * Math.sin(ang);
+    c += amps[i] * Math.cos(ang);
+  }
+  let ph = (Math.atan2(s, c) * step / (2 * Math.PI)) % step;
   if (ph < 0) ph += step;          // python % semantics (result sign = divisor)
   return ph;
 }
 
-function peakDeviations(peaks, step, phase){
-  const dev = new Float64Array(peaks.length);
-  for (let i = 0; i < peaks.length; i++){
-    const lines = roundHalfEven((peaks[i] - phase) / step) * step + phase;
-    let v = Math.abs(peaks[i] - lines);
-    const alt = step - v;
-    dev[i] = Math.min(v, alt);
+function fitLines(pos, amps, step){
+  let phase = circularPhase(amps, pos, step);
+  for (let pass = 0; pass < 4; pass++){
+    let sw = 0, sk = 0, sp = 0, skk = 0, skp = 0;
+    for (let i = 0; i < pos.length; i++){
+      const p = pos[i], a = amps[i];
+      const k = rint((p - phase) / step);
+      if (Math.abs(p - (phase + k * step)) > ALIGN_TOL * step) continue;
+      sw += a;
+      sk += a * k;
+      sp += a * p;
+      skk += a * k * k;
+      skp += a * k * p;
+    }
+    const den = sw * skk - sk * sk;
+    if (den <= 0) break;
+    step = (sw * skp - sk * sp) / den;
+    phase = (sp - step * sk) / sw;
+  }
+  return { step, phase };
+}
+
+function snapGrid(step, phase, size){
+  const origin = phase - rint(phase / step) * step;
+  const n = rint(size / step);
+  if (n >= 2){
+    const end = phase + rint((size - phase) / step) * step - size;
+    if (Math.max(Math.abs(origin), Math.abs(end)) <= Math.max(SNAP_PX, SNAP_CELL * step))
+      return { step: size / n, origin: 0.0 };
+  }
+  return { step, origin };
+}
+
+function lineDeviation(pos, step, origin){
+  const dev = new Float64Array(pos.length);
+  for (let i = 0; i < pos.length; i++){
+    dev[i] = Math.abs(pos[i] - (origin + rint((pos[i] - origin) / step) * step));
   }
   return dev;
 }
 
-function detectGridAxis(profile, minScale, maxScale){
-  const peaks = findStrongPeaks(profile);
-  if (peaks.length < 8)
-    throw new Error("not enough edge structure to detect a grid");
-  const amps = peaks.map(p => profile[p]);
-  let triedOk = false;
-  for (let i = 0;; i++){
-    const step = maxScale - i * SEARCH_STEP;
-    if (!(step > minScale - 1e-9)) break;    // np.arange(max, min-1e-9, -step)
-    const phase = circularPhase(amps, peaks, step);
-    const lo = -ALIGN_TOL * step, hi = ALIGN_TOL * step;
-    for (let j = 0;; j++){
-      const dp = lo + j * 0.25;
-      if (dp >= hi) break;                   // np.arange(lo, hi, 0.25)
-      const p = (phase + dp) % step;
-      let ok = true, k = 0;
-      // FIT_MARGIN mirrors gridsprite.py: knife-edge fits exactly at the
-      // tolerance boundary are rejected so JS matches numpy on razor ties
-      const limit = ALIGN_TOL * step - 1e-6;
-      for (; k < peaks.length; k++){
-        const lines = roundHalfEven((peaks[k] - p) / step) * step + p;
-        let v = Math.abs(peaks[k] - lines);
-        if (v > step - v) v = step - v;
-        if (v > limit){ ok = false; break; }
-      }
-      if (ok) return { step, phase: p, dev: peakDeviations(peaks, step, p) };
-    }
-    triedOk = true;
+function lineConfidence(pos, amps, step, origin){
+  let s = 0, c = 0, w = 0;
+  for (let i = 0; i < pos.length; i++){
+    const ang = 2 * Math.PI * (pos[i] - origin) / step;
+    s += amps[i] * Math.sin(ang);
+    c += amps[i] * Math.cos(ang);
+    w += amps[i];
   }
-  if (triedOk)
-    throw new Error("no common grid phase fits all strong edges; " +
-                    "the image may mix resolutions or be floating art");
-  throw new Error("no grid found");
+  return Math.sqrt(s * s + c * c) / w;
 }
 
-function detectGrid(img, minScale, maxScale){
-  const px = edgeProfile(img, 1);   // vertical boundaries
-  const py = edgeProfile(img, 0);   // horizontal boundaries
-  const gx = detectGridAxis(px, minScale, maxScale);
-  const gy = detectGridAxis(py, minScale, maxScale);
-  const W = img.width, H = img.height;
-  const ncols = Math.max(2, rint((W - gx.phase) / gx.step));
-  const nrows = Math.max(2, rint((H - gy.phase) / gy.step));
+function detectGrid(image, minScale, maxScale){
+  const W = image.width, H = image.height;
+  const axes = [];
+  for (const [axis, size] of [[1, W], [0, H]]){
+    const { pos, amps } = findStrongPeaks(edgeProfile(image, axis));
+    if (pos.length < MIN_PEAKS)
+      throw new Error("not enough edge structure to detect a grid");
+    const { score, f0, df } = spectrum(pos, amps, minScale, maxScale, size);
+    axes.push({ pos, amps, size, score, f0, df,
+                step: 1.0 / (f0 + df * pickPeriod(score)) });
+  }
+  const s0 = axes[0].step, s1 = axes[1].step;
+  if (Math.abs(s0 - s1) > 0.02 * Math.max(s0, s1)){
+    for (const cand of [Math.max(s0, s1), Math.min(s0, s1)]){
+      if (axes.every(ax => periodFits(ax, cand))){
+        for (const ax of axes) ax.step = cand;
+        break;
+      }
+    }
+  }
+  const out = axes.map(ax => {
+    const fit = fitLines(ax.pos, ax.amps, ax.step);
+    const { step, origin } = snapGrid(fit.step, fit.phase, ax.size);
+    return { step, origin, dev: lineDeviation(ax.pos, step, origin),
+             conf: lineConfidence(ax.pos, ax.amps, step, origin) };
+  });
+  const [gx, gy] = out;
   return {
-    sx: gx.step, x0: gx.phase, sy: gy.step, y0: gy.phase,
-    ncols, nrows, devX: gx.dev, devY: gy.dev,
+    sx: gx.step, x0: gx.origin, sy: gy.step, y0: gy.origin,
+    ncols: Math.max(2, rint((W - gx.origin) / gx.step)),
+    nrows: Math.max(2, rint((H - gy.origin) / gy.step)),
+    devX: gx.dev, devY: gy.dev, exact: false, conf: Math.min(gx.conf, gy.conf),
   };
 }
 
@@ -293,240 +347,389 @@ function exactGrid(image){
   };
 }
 
-/* RGBA image -> the RGB image grid detection reads. */
-function rgbOf(image){
-  const n = image.width * image.height, d = image.data;
-  const rgb = new Uint8Array(n * 3);
-  for (let i = 0; i < n; i++){
-    rgb[i*3] = d[i*4]; rgb[i*3+1] = d[i*4+1]; rgb[i*3+2] = d[i*4+2];
+/* A few-color image that reads as 1px clean pixel art but is really a
+ * smeared upscale: {grid, cells, clear, rmse}, or null. */
+function imageSpread(image){
+  const d = image.data, total = image.width * image.height;
+  let n = 0;
+  const s = [0, 0, 0], q = [0, 0, 0];
+  for (let i = 0; i < total; i++){
+    if (d[i*4+3] < ALPHA_CUT) continue;
+    n++;
+    for (let ch = 0; ch < 3; ch++){ const v = d[i*4+ch]; s[ch] += v; q[ch] += v * v; }
   }
-  return { width: image.width, height: image.height, data: rgb };
+  if (!n) return 0.0;
+  let num = 0.0;
+  for (let ch = 0; ch < 3; ch++) num += q[ch] - s[ch] * s[ch] / n;
+  return Math.sqrt(num / n);
+}
+
+function smearedGrid(image, minScale, maxScale){
+  let grid;
+  try { grid = detectGrid(image, minScale, maxScale); }
+  catch (e){ return null; }
+  if (grid.conf < SMEAR_CONF) return null;
+  const { cells, clear, rmse } = rectify(image, grid);
+  if (rmse > SMEAR_FLAT * imageSpread(image)) return null;
+  return { grid, cells, clear, rmse };
 }
 
 /* ----------------------------------------------------------- rectification */
 
-function rectify(img, grid, inner){
-  if (inner === undefined) inner = 0.15;
-  const H = img.height, W = img.width, d = img.data;
-  const {nrows, ncols, sx, sy, x0, y0} = grid;
-  const cells = new Uint8Array(nrows * ncols * 3);
-  let rmseNum = 0, rmseDen = 0;
-  for (let i = 0; i < nrows; i++){
-    let ya = Math.max(0, Math.floor(y0 + i * sy + inner * sy));
-    let yb = Math.min(H, Math.ceil(y0 + (i + 1) * sy - inner * sy));
-    if (yb <= ya){
-      const oldYa = ya;
-      ya = Math.max(0, i * 1);
-      yb = Math.min(H, oldYa + 1);
+function cellSpan(origin, step, i, size, inner){
+  let a = Math.max(0, Math.floor(origin + i * step + inner * step));
+  let b = Math.min(size, Math.ceil(origin + (i + 1) * step - inner * step));
+  if (b <= a){
+    a = Math.min(size - 1, Math.max(0, Math.floor(origin + (i + 0.5) * step)));
+    b = a + 1;
+  }
+  return [a, b];
+}
+
+/* keys: packed 0xRRGGBB of the cell's opaque pixels -> [r, g, b] */
+function cellColor(keys){
+  const n = keys.length;
+  const counts = new Map();
+  for (const k of keys) counts.set(k, (counts.get(k) || 0) + 1);
+  let top = -1, topCount = 0;                // most common, smallest key on ties
+  for (const [k, c] of counts){
+    if (c > topCount || (c === topCount && k < top)){ top = k; topCount = c; }
+  }
+  if (topCount >= n * MODE_SHARE) return [(top >> 16) & 255, (top >> 8) & 255, top & 255];
+  const ch = [new Int32Array(n), new Int32Array(n), new Int32Array(n)];
+  for (let i = 0; i < n; i++){
+    ch[0][i] = (keys[i] >> 16) & 255; ch[1][i] = (keys[i] >> 8) & 255; ch[2][i] = keys[i] & 255;
+  }
+  let cur = ch.map(c => Int32Array.from(c).sort()[(n - 1) >> 1]);
+  for (let pass = 0; pass < 2; pass++){
+    const sum = [0, 0, 0];
+    let m = 0;
+    for (let i = 0; i < n; i++){
+      const dr = ch[0][i] - cur[0], dg = ch[1][i] - cur[1], db = ch[2][i] - cur[2];
+      if (dr * dr + dg * dg + db * db > CELL_TOL * CELL_TOL) continue;
+      m++;
+      sum[0] += ch[0][i]; sum[1] += ch[1][i]; sum[2] += ch[2][i];
     }
+    if (!m) break;
+    cur = sum.map(v => rint(v / m));
+  }
+  return cur;
+}
+
+function rectify(image, grid, inner){
+  if (inner === undefined) inner = 0.15;
+  const H = image.height, W = image.width, d = image.data;
+  const { nrows, ncols, sx, sy, x0, y0 } = grid;
+  const cells = new Uint8Array(nrows * ncols * 3);
+  const clear = new Uint8Array(nrows * ncols);
+  let rmseNum = 0.0, rmseDen = 0;
+  for (let i = 0; i < nrows; i++){
+    const [ya, yb] = cellSpan(y0, sy, i, H, inner);
     for (let j = 0; j < ncols; j++){
-      let xa = Math.max(0, Math.floor(x0 + j * sx + inner * sx));
-      let xb = Math.min(W, Math.ceil(x0 + (j + 1) * sx - inner * sx));
-      if (xb <= xa) xb = Math.min(W, xa + 1);
-      // dominant color (np.unique lexicographic order, argmax = first max)
-      const counts = new Map();               // key -> count
-      const sums = [0, 0, 0];
-      let n = 0;
+      const [xa, xb] = cellSpan(x0, sx, j, W, inner);
+      const keys = [];
       for (let y = ya; y < yb; y++){
-        const base = y * W * 3;
         for (let x = xa; x < xb; x++){
-          const p = base + x * 3;
-          const key = (d[p] << 16) | (d[p+1] << 8) | d[p+2];
-          counts.set(key, (counts.get(key) || 0) + 1);
-          sums[0] += d[p]; sums[1] += d[p+1]; sums[2] += d[p+2];
-          n++;
+          const p = (y * W + x) * 4;
+          if (d[p+3] >= ALPHA_CUT) keys.push((d[p] << 16) | (d[p+1] << 8) | d[p+2]);
         }
       }
-      const keys = [...counts.keys()].sort((a, b) => a - b);
-      let bestKey = -1, bestCount = -1;
-      for (const key of keys){
-        const cnt = counts.get(key);
-        if (cnt > bestCount){ bestCount = cnt; bestKey = key; }
-      }
-      const ci = (i * ncols + j) * 3;
-      cells[ci]   = (bestKey >> 16) & 255;
-      cells[ci+1] = (bestKey >> 8) & 255;
-      cells[ci+2] = bestKey & 255;
-      // per-cell-mean reconstruction RMSE
-      const mr = sums[0] / n, mg = sums[1] / n, mb = sums[2] / n;
-      for (let y = ya; y < yb; y++){
-        const base = y * W * 3;
-        for (let x = xa; x < xb; x++){
-          const p = base + x * 3;
-          rmseNum += (d[p] - mr) ** 2 + (d[p+1] - mg) ** 2 + (d[p+2] - mb) ** 2;
-        }
+      const n = keys.length;
+      if (n * 2 < (yb - ya) * (xb - xa)){ clear[i * ncols + j] = 1; continue; }
+      const rgb = cellColor(keys);
+      cells.set(rgb, (i * ncols + j) * 3);
+      for (const shift of [16, 8, 0]){
+        let s = 0, q = 0;
+        for (const k of keys){ const v = (k >> shift) & 255; s += v; q += v * v; }
+        rmseNum += q - s * s / n;
       }
       rmseDen += n;
     }
   }
-  const rmse = Math.sqrt(rmseNum / Math.max(1, rmseDen));
-  return { cells, rmse };
+  return { cells, clear, rmse: Math.sqrt(rmseNum / Math.max(1, rmseDen)) };
 }
 
 /* ------------------------------------------------------------ quantization */
 
-function buildPalette(cells, nrows, ncols, tol){
-  const flat = new Float64Array(nrows * ncols * 3);
-  for (let i = 0; i < flat.length; i++) flat[i] = cells[i];
-  // np.unique(axis=0): lexically sorted unique colors + counts + inverse
-  const uniqMap = new Map(); // key -> {idx, count}
-  const uniqKeys = [];
-  const inv = new Int32Array(nrows * ncols);
-  for (let i = 0; i < nrows * ncols; i++){
+/* sRGB 0..255 -> OKLab, as a Float64Array of L, a, b triples */
+function oklab(rgb){
+  const n = rgb.length / 3;
+  const out = new Float64Array(n * 3);
+  const lin = v => {
+    const c = v / 255.0;
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  for (let i = 0; i < n; i++){
+    const r = lin(rgb[i*3]), g = lin(rgb[i*3+1]), b = lin(rgb[i*3+2]);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    out[i*3]   = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    out[i*3+1] = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    out[i*3+2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+  }
+  return out;
+}
+
+/* squared OKLab distance between entry i of a and entry j of b */
+function labD2(a, i, b, j){
+  const d0 = a[i*3] - b[j*3], d1 = a[i*3+1] - b[j*3+1], d2 = a[i*3+2] - b[j*3+2];
+  return d0 * d0 + d1 * d1 + d2 * d2;
+}
+
+function tolD2(tol){
+  const t = tol / LAB_SCALE;
+  return t * t;
+}
+
+function buildPalette(cells, clear, nrows, ncols, tol){
+  const N = nrows * ncols;
+  const mapping = new Int32Array(N).fill(CLEAR);
+  const countOf = new Map();
+  for (let i = 0; i < N; i++){
+    if (clear && clear[i]) continue;
     const key = (cells[i*3] << 16) | (cells[i*3+1] << 8) | cells[i*3+2];
-    let e = uniqMap.get(key);
-    if (e === undefined){
-      e = { idx: uniqKeys.length, key, count: 0 };
-      uniqMap.set(key, e);
-      uniqKeys.push(key);
-    }
-    e.count++;
-    inv[i] = e.idx;
+    countOf.set(key, (countOf.get(key) || 0) + 1);
   }
-  uniqKeys.sort((a, b) => a - b);
-  // remap uniq indices to sorted order
-  const sortedIdx = uniqKeys.map(key => uniqMap.get(key).idx); // old idx per sorted
-  const sortedCounts = uniqKeys.map(key => uniqMap.get(key).count);
-  // inv must map to sorted positions:
-  const oldToSorted = new Int32Array(uniqKeys.length);
-  for (let s = 0; s < uniqKeys.length; s++) oldToSorted[sortedIdx[s]] = s;
-  for (let i = 0; i < inv.length; i++) inv[i] = oldToSorted[inv[i]];
-  const uniq = new Uint8Array(uniqKeys.length * 3);
-  for (let s = 0; s < uniqKeys.length; s++){
-    uniq[s*3]   = (uniqKeys[s] >> 16) & 255;
-    uniq[s*3+1] = (uniqKeys[s] >> 8) & 255;
-    uniq[s*3+2] = uniqKeys[s] & 255;
-  }
+  const ukeys = [...countOf.keys()].sort((a, b) => a - b);
+  const U = ukeys.length;
+  if (!U) return { palette: new Uint8Array(0), mapping };
+  const indexOf = new Map(ukeys.map((k, u) => [k, u]));
+  const counts = ukeys.map(k => countOf.get(k));
+  const uniq = new Uint8Array(U * 3);
+  ukeys.forEach((k, u) => {
+    uniq[u*3] = (k >> 16) & 255; uniq[u*3+1] = (k >> 8) & 255; uniq[u*3+2] = k & 255;
+  });
+  const lab = oklab(uniq);
+  const limit = tolD2(tol);
 
-  // greedy merging in descending count order (stable for ties)
-  const order = uniqKeys.map((_, s) => s)
-    .sort((a, b) => (sortedCounts[b] - sortedCounts[a]) || (a - b));
-  const pal = [];
-  for (const idx of order){
-    const cr = uniq[idx*3], cg = uniq[idx*3+1], cb = uniq[idx*3+2];
-    const w = sortedCounts[idx];
-    let merged = false;
-    for (const p of pal){
-      const dr = cr - p.cent[0], dg = cg - p.cent[1], db2 = cb - p.cent[2];
-      const dist = Math.sqrt(dr*dr + dg*dg + db2*db2);
-      if (dist <= tol){
-        p.count += w;
-        p.sum[0] += cr * w; p.sum[1] += cg * w; p.sum[2] += cb * w;
-        p.cent[0] = p.sum[0] / p.count;
-        p.cent[1] = p.sum[1] / p.count;
-        p.cent[2] = p.sum[2] / p.count;
-        merged = true;
-        break;
-      }
+  // nearest cluster within tol, else a new one; most-used colors first
+  const order = ukeys.map((_, u) => u).sort((a, b) => (counts[b] - counts[a]) || (a - b));
+  let cents = [];                             // flat L, a, b
+  const assign = new Int32Array(U);
+  const nearest = u => {
+    let best = 0, bestD = Infinity;
+    for (let k = 0; k < cents.length / 3; k++){
+      const dd = labD2(cents, k, lab, u);
+      if (dd < bestD){ bestD = dd; best = k; }
     }
-    if (!merged){
-      pal.push({ cent: [cr, cg, cb], count: w, sum: [cr * w, cg * w, cb * w] });
+    return [best, bestD];
+  };
+  for (const u of order){
+    if (cents.length){
+      const [k, dd] = nearest(u);
+      if (dd <= limit){ assign[u] = k; continue; }
     }
+    assign[u] = cents.length / 3;
+    cents.push(lab[u*3], lab[u*3+1], lab[u*3+2]);
   }
-
-  const K = pal.length;
-  let centroids = new Float64Array(K * 3);
-  for (let k = 0; k < K; k++){
-    centroids[k*3] = pal[k].cent[0];
-    centroids[k*3+1] = pal[k].cent[1];
-    centroids[k*3+2] = pal[k].cent[2];
-  }
-
-  let idxMap;
+  const K = cents.length / 3;
   for (let pass = 0; pass < 2; pass++){
-    // idx_map = argmin over squared distances (first minimum wins)
-    idxMap = new Int32Array(uniqKeys.length);
-    for (let s = 0; s < uniqKeys.length; s++){
-      let best = 0, bestD = Infinity;
-      for (let k = 0; k < K; k++){
-        const dr = uniq[s*3]   - centroids[k*3];
-        const dg = uniq[s*3+1] - centroids[k*3+1];
-        const db = uniq[s*3+2] - centroids[k*3+2];
-        const dd = dr*dr + dg*dg + db*db;
-        if (dd < bestD){ bestD = dd; best = k; }
-      }
-      idxMap[s] = best;
+    const sums = new Float64Array(K * 3), tot = new Float64Array(K);
+    for (let u = 0; u < U; u++){
+      const k = assign[u];
+      sums[k*3] += lab[u*3] * counts[u];
+      sums[k*3+1] += lab[u*3+1] * counts[u];
+      sums[k*3+2] += lab[u*3+2] * counts[u];
+      tot[k] += counts[u];
     }
-    if (pass === 0){
-      // refine centroids: weighted mean of member colors
-      const sums = new Float64Array(K * 3);
-      const cnts = new Float64Array(K);
-      for (let s = 0; s < uniqKeys.length; s++){
-        const k = idxMap[s], w = sortedCounts[s];
-        sums[k*3]   += uniq[s*3]   * w;
-        sums[k*3+1] += uniq[s*3+1] * w;
-        sums[k*3+2] += uniq[s*3+2] * w;
-        cnts[k] += w;
+    for (let k = 0; k < K; k++){
+      if (tot[k] > 0){
+        cents[k*3] = sums[k*3] / tot[k];
+        cents[k*3+1] = sums[k*3+1] / tot[k];
+        cents[k*3+2] = sums[k*3+2] / tot[k];
       }
-      for (let k = 0; k < K; k++){
-        if (cnts[k] > 0){
-          centroids[k*3]   = sums[k*3]   / cnts[k];
-          centroids[k*3+1] = sums[k*3+1] / cnts[k];
-          centroids[k*3+2] = sums[k*3+2] / cnts[k];
-        }
-      }
-    } else {
-      // keep idxMap (final assignment with refined centroids)
     }
+    for (let u = 0; u < U; u++) assign[u] = nearest(u)[0];
   }
-  // mapping = idx_map[inv], palette = rounded centroids
-  const palette = new Uint8Array(K * 3);
+
+  // one color per cluster, clusters sharing a color merged
+  const palKeys = [], index = new Map();
+  const clusterToPal = new Int32Array(K).fill(-1);
   for (let k = 0; k < K; k++){
-    palette[k*3]   = roundHalfEven(centroids[k*3]);
-    palette[k*3+1] = roundHalfEven(centroids[k*3+1]);
-    palette[k*3+2] = roundHalfEven(centroids[k*3+2]);
+    let total = 0, top = -1, topW = 0;
+    const sum = [0, 0, 0];
+    for (let u = 0; u < U; u++){
+      if (assign[u] !== k) continue;
+      const w = counts[u];
+      total += w;
+      if (w > topW){ topW = w; top = u; }
+      sum[0] += uniq[u*3] * w; sum[1] += uniq[u*3+1] * w; sum[2] += uniq[u*3+2] * w;
+    }
+    if (top < 0) continue;
+    const rgb = topW * 2 >= total
+      ? [uniq[top*3], uniq[top*3+1], uniq[top*3+2]]
+      : sum.map(v => rint(v / total));
+    const key = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+    if (!index.has(key)){ index.set(key, palKeys.length); palKeys.push(key); }
+    clusterToPal[k] = index.get(key);
   }
-  const mapping = new Uint16Array(nrows * ncols);
-  for (let i = 0; i < nrows * ncols; i++) mapping[i] = idxMap[inv[i]];
+  const palette = new Uint8Array(palKeys.length * 3);
+  palKeys.forEach((k, i) => {
+    palette[i*3] = (k >> 16) & 255; palette[i*3+1] = (k >> 8) & 255; palette[i*3+2] = k & 255;
+  });
+  for (let i = 0; i < N; i++){
+    if (clear && clear[i]) continue;
+    const key = (cells[i*3] << 16) | (cells[i*3+1] << 8) | cells[i*3+2];
+    mapping[i] = clusterToPal[assign[indexOf.get(key)]];
+  }
   return { palette, mapping };
 }
 
-/* -------------------------------------------------- background / sections */
+function paletteCounts(palette, mapping){
+  const counts = new Array(palette.length / 3).fill(0);
+  for (let i = 0; i < mapping.length; i++) if (mapping[i] !== CLEAR) counts[mapping[i]]++;
+  return counts;
+}
 
-function despeckle(mapping, nrows, ncols, maxSize, skipIdx){
-  const map = mapping.slice();
-  const skip = skipIdx instanceof Set ? skipIdx : new Set(skipIdx || []);
-  const labelOf = new Int32Array(nrows * ncols).fill(-1);
-  const regions = []; // {c, cells: [{y,x},...], set: Set("y,x")}
-  for (let y = 0; y < nrows; y++){
-    for (let x = 0; x < ncols; x++){
-      if (labelOf[y * ncols + x] >= 0) continue;
-      const rid = regions.length;
-      const c = map[y * ncols + x];
-      const startKey = y + "," + x;
-      const entry = { c, cells: [startKey], set: new Set([startKey]) };
-      labelOf[y * ncols + x] = rid;
-      const stack = [[y, x]];
-      while (stack.length){
-        const [cy, cx] = stack.pop();
-        const neigh = [[cy-1, cx], [cy+1, cx], [cy, cx-1], [cy, cx+1]];
-        for (const [ny, nx] of neigh){
-          if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
-          if (labelOf[ny * ncols + nx] >= 0) continue;
-          if (map[ny * ncols + nx] !== c) continue;
-          labelOf[ny * ncols + nx] = rid;
-          const key = ny + "," + nx;
-          entry.cells.push(key);
-          entry.set.add(key);
-          stack.push([ny, nx]);
-        }
-      }
-      regions.push(entry);
+/* {palette, mapping, remap}: unused entries dropped (in `order`, default as
+ * they are); remap[old index] = new index, or -1 when the entry is gone. */
+function dropUnused(palette, mapping, order){
+  const K = palette.length / 3;
+  const counts = paletteCounts(palette, mapping);
+  const keep = (order || counts.map((_, k) => k)).filter(k => counts[k]);
+  const remap = new Int32Array(K).fill(CLEAR);
+  const pal = new Uint8Array(keep.length * 3);
+  keep.forEach((k, i) => {
+    remap[k] = i;
+    pal[i*3] = palette[k*3]; pal[i*3+1] = palette[k*3+1]; pal[i*3+2] = palette[k*3+2];
+  });
+  const map = new Int32Array(mapping.length);
+  for (let i = 0; i < mapping.length; i++) map[i] = mapping[i] === CLEAR ? CLEAR : remap[mapping[i]];
+  return { palette: pal, mapping: map, remap };
+}
+
+function sortPalette(palette, mapping){
+  const counts = paletteCounts(palette, mapping);
+  const key = k => (palette[k*3] << 16) | (palette[k*3+1] << 8) | palette[k*3+2];
+  const order = counts.map((_, k) => k)
+    .sort((a, b) => (counts[b] - counts[a]) || (key(a) - key(b)));
+  return dropUnused(palette, mapping, order);
+}
+
+function foldRare(palette, mapping, rare, tol){
+  const map = Int32Array.from(mapping);
+  const K = palette.length / 3;
+  const counts = paletteCounts(palette, map);
+  const lab = oklab(palette);
+  const limit = tolD2(RARE_REACH * tol);
+  const order = counts.map((_, k) => k).sort((a, b) => (counts[a] - counts[b]) || (a - b));
+  for (const k of order){
+    if (!(counts[k] > 0 && counts[k] <= rare)) continue;
+    let j = -1, bestD = Infinity;
+    for (let o = 0; o < K; o++){
+      if (o === k || counts[o] === 0) continue;
+      const dd = labD2(lab, o, lab, k);
+      if (dd < bestD){ bestD = dd; j = o; }
+    }
+    if (j >= 0 && bestD <= limit){
+      for (let i = 0; i < map.length; i++) if (map[i] === k) map[i] = j;
+      counts[j] += counts[k];
+      counts[k] = 0;
     }
   }
-  let removedRegions = 0, removedCells = 0;
-  for (const reg of regions){
-    if (reg.c === CLEAR || skip.has(reg.c) || reg.cells.length >= maxSize) continue;
-    const c = reg.c;
-    const votes = new Map();
-    for (const key of reg.cells){
-      const [cy, cx] = key.split(",").map(Number);
-      const neigh = [[cy-1, cx], [cy+1, cx], [cy, cx-1], [cy, cx+1]];
-      for (const [ny, nx] of neigh){
+  return dropUnused(palette, map);
+}
+
+function reducePalette(palette, mapping, maxColors){
+  const map = Int32Array.from(mapping);
+  const counts = paletteCounts(palette, map);
+  const lab = oklab(palette);
+  const alive = counts.map((_, k) => k).filter(k => counts[k]);
+  while (alive.length > Math.max(1, maxColors)){
+    let bestD = Infinity, bi = -1, bj = -1;
+    for (let n = 0; n < alive.length - 1; n++){
+      for (let m = n + 1; m < alive.length; m++){
+        const dd = labD2(lab, alive[m], lab, alive[n]);
+        if (dd < bestD){ bestD = dd; bi = alive[n]; bj = alive[m]; }
+      }
+    }
+    const [gone, kept] = counts[bi] >= counts[bj] ? [bj, bi] : [bi, bj];
+    for (let i = 0; i < map.length; i++) if (map[i] === gone) map[i] = kept;
+    counts[kept] += counts[gone];
+    counts[gone] = 0;
+    alive.splice(alive.indexOf(gone), 1);
+  }
+  return dropUnused(palette, map);
+}
+
+/* ----------------------------------------------------------------- cleanup */
+
+/* Connected components of the cells where member(i) is true, as arrays of
+ * cell indices in discovery order (row-major seeds, depth-first). */
+function components(member, nrows, ncols, nbrs){
+  const seen = new Uint8Array(nrows * ncols);
+  const out = [];
+  for (let s = 0; s < nrows * ncols; s++){
+    if (seen[s] || !member(s)) continue;
+    seen[s] = 1;
+    const stack = [s], comp = [];
+    while (stack.length){
+      const i = stack.pop();
+      comp.push(i);
+      const y = Math.floor(i / ncols), x = i % ncols;
+      for (const [dy, dx] of nbrs){
+        const ny = y + dy, nx = x + dx;
         if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
-        if (reg.set.has(ny + "," + nx)) continue;
-        const cc = map[ny * ncols + nx];
+        const j = ny * ncols + nx;
+        if (seen[j] || !member(j)) continue;
+        seen[j] = 1;
+        stack.push(j);
+      }
+    }
+    out.push(comp);
+  }
+  return out;
+}
+
+function rgbDist(palette, i, j){
+  const dr = palette[i*3] - palette[j*3], dg = palette[i*3+1] - palette[j*3+1],
+        db = palette[i*3+2] - palette[j*3+2];
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+/* Returns a new mapping; palette + tol > 0 turn on the color gate. */
+function despeckle(mapping, nrows, ncols, maxSize, skipIdx, palette, tol){
+  const map = Int32Array.from(mapping);
+  const skip = skipIdx instanceof Set ? skipIdx : new Set(skipIdx || []);
+  const gated = tol > 0 && palette;
+  // same-color regions, 8-connected, ordered by their first cell
+  const seen = new Uint8Array(nrows * ncols);
+  const regions = [];
+  for (let s = 0; s < nrows * ncols; s++){
+    if (seen[s]) continue;
+    const c = map[s];
+    seen[s] = 1;
+    const stack = [s], comp = [];
+    while (stack.length){
+      const i = stack.pop();
+      comp.push(i);
+      const y = Math.floor(i / ncols), x = i % ncols;
+      for (const [dy, dx] of N8){
+        const ny = y + dy, nx = x + dx;
+        if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
+        const j = ny * ncols + nx;
+        if (seen[j] || map[j] !== c) continue;
+        seen[j] = 1;
+        stack.push(j);
+      }
+    }
+    if (c !== CLEAR && !skip.has(c) && comp.length < maxSize) regions.push({ c, comp });
+  }
+  let removedRegions = 0, removedCells = 0;
+  for (const { c, comp } of regions){
+    const inside = new Set(comp);
+    const votes = new Map();
+    for (const i of comp){
+      const y = Math.floor(i / ncols), x = i % ncols;
+      for (const [dy, dx] of N4){
+        const ny = y + dy, nx = x + dx;
+        if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
+        const j = ny * ncols + nx;
+        if (inside.has(j)) continue;
+        const cc = map[j];
         if (cc === c) continue;
+        if (gated && (cc === CLEAR || rgbDist(palette, cc, c) > tol)) continue;
         votes.set(cc, (votes.get(cc) || 0) + 1);
       }
     }
@@ -535,15 +738,175 @@ function despeckle(mapping, nrows, ncols, maxSize, skipIdx){
     for (const [cc, cnt] of votes){         // Map preserves insertion order
       if (cnt > bestCount){ bestCount = cnt; best = cc; }
     }
-    for (const key of reg.cells){
-      const [cy, cx] = key.split(",").map(Number);
-      map[cy * ncols + cx] = best;
-    }
+    for (const i of comp) map[i] = best;
     removedRegions++;
-    removedCells += reg.cells.length;
+    removedCells += comp.length;
   }
   return { mapping: map, removedRegions, removedCells };
 }
+
+/* [most common opaque index among the 8 neighbors, how many have it] */
+function majority(m, nrows, ncols, i){
+  const y = Math.floor(i / ncols), x = i % ncols;
+  const counts = new Map();
+  for (const [dy, dx] of N8){
+    const ny = y + dy, nx = x + dx;
+    if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
+    const v = m[ny * ncols + nx];
+    if (v >= 0) counts.set(v, (counts.get(v) || 0) + 1);
+  }
+  let best = null, bestCount = 0;
+  for (const [v, cnt] of counts){
+    if (cnt > bestCount){ bestCount = cnt; best = v; }
+  }
+  return [best, bestCount];
+}
+
+function luminance(palette, i){
+  return 0.299 * palette[i*3] + 0.587 * palette[i*3+1] + 0.114 * palette[i*3+2];
+}
+
+/* opts: {bgIdx, keepBg, speck, gap, pinhole, fringe, orphanTol, punchBg};
+ * missing values take CLEAN_DEFAULTS. Returns {mapping (new), report}. */
+function clean(mapping, nrows, ncols, palette, opts){
+  const o = Object.assign({}, CLEAN_DEFAULTS, opts || {});
+  const bgIdx = (o.bgIdx === null || o.bgIdx === undefined) ? null : o.bgIdx;
+  const N = nrows * ncols;
+  const mask = bgIdx !== null ? backgroundMask(mapping, nrows, ncols, bgIdx) : null;
+  const m = Int32Array.from(mapping);
+  if (mask) for (let i = 0; i < N; i++) if (mask[i]) m[i] = CLEAR;
+  const rep = { specks: 0, speck_cells: 0, fringe: 0, fringe_cells: 0,
+                pinholes: 0, orphans: 0, punched: 0 };
+  if (o.punchBg && bgIdx !== null){
+    for (let i = 0; i < N; i++) if (m[i] === bgIdx){ m[i] = CLEAR; rep.punched++; }
+  }
+  const onBorder = i => {
+    const y = Math.floor(i / ncols), x = i % ncols;
+    return y === 0 || y === nrows - 1 || x === 0 || x === ncols - 1;
+  };
+  const bgLike = idx => bgIdx !== null && rgbDist(palette, idx, bgIdx) <= BG_LIKE;
+
+  if (o.speck > 0){
+    const islands = components(i => m[i] >= 0, nrows, ncols, N8);
+    const anchor = new Uint8Array(N);
+    let any = false;
+    for (const comp of islands){
+      if (comp.length > o.speck){ any = true; for (const i of comp) anchor[i] = 1; }
+    }
+    if (any){
+      for (const comp of islands){
+        if (comp.length > o.speck) continue;
+        const near = comp.some(i => {
+          const y = Math.floor(i / ncols), x = i % ncols;
+          for (let ny = Math.max(0, y - o.gap); ny < Math.min(nrows, y + o.gap + 1); ny++){
+            for (let nx = Math.max(0, x - o.gap); nx < Math.min(ncols, x + o.gap + 1); nx++){
+              if (anchor[ny * ncols + nx]) return true;
+            }
+          }
+          return false;
+        });
+        if (near && !comp.every(i => bgLike(m[i]))) continue;
+        for (const i of comp) m[i] = CLEAR;
+        rep.specks++;
+        rep.speck_cells += comp.length;
+      }
+    }
+  }
+
+  if (o.fringe > 0){
+    const seen = new Uint8Array(N);
+    for (let s = 0; s < N; s++){
+      if (seen[s] || m[s] < 0) continue;
+      const seed = m[s];
+      seen[s] = 1;
+      const stack = [s], blob = [];
+      while (stack.length){
+        const i = stack.pop();
+        blob.push(i);
+        const y = Math.floor(i / ncols), x = i % ncols;
+        for (const [dy, dx] of N8){
+          const ny = y + dy, nx = x + dx;
+          if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
+          const j = ny * ncols + nx;
+          if (seen[j] || m[j] < 0 || rgbDist(palette, m[j], seed) > BLOB_TOL) continue;
+          seen[j] = 1;
+          stack.push(j);
+        }
+      }
+      if (blob.length > o.fringe) continue;
+      const inside = new Set(blob), around = new Set();
+      for (const i of blob){
+        const y = Math.floor(i / ncols), x = i % ncols;
+        for (const [dy, dx] of N8){
+          const ny = y + dy, nx = x + dx;
+          if (ny < 0 || nx < 0 || ny >= nrows || nx >= ncols) continue;
+          const j = ny * ncols + nx;
+          if (!inside.has(j)) around.add(j);
+        }
+      }
+      const ring = [...around].filter(j => m[j] >= 0).map(j => m[j]);
+      const onEdge = [...around].some(j => m[j] < 0) || blob.some(onBorder);
+      if (!onEdge || !ring.length) continue;
+      let halo;
+      if (bgIdx !== null){
+        halo = rgbDist(palette, seed, bgIdx) <= HALO_TOL &&
+               ring.every(c => rgbDist(palette, c, bgIdx) > HALO_TOL);
+      } else {
+        const light = luminance(palette, seed);
+        halo = light >= 150 && ring.every(c => light - luminance(palette, c) >= 70);
+      }
+      if (!halo) continue;
+      for (const i of blob){
+        const [idx, n] = majority(m, nrows, ncols, i);
+        m[i] = n >= 4 ? idx : CLEAR;
+      }
+      rep.fringe++;
+      rep.fringe_cells += blob.length;
+    }
+  }
+
+  if (o.pinhole > 0){
+    for (const comp of components(i => m[i] < 0, nrows, ncols, N4)){
+      if (comp.length > o.pinhole || comp.some(onBorder)) continue;
+      const fills = comp.map(i => majority(m, nrows, ncols, i)[0]);
+      comp.forEach((i, k) => { if (fills[k] !== null) m[i] = fills[k]; });
+      rep.pinholes++;
+    }
+  }
+
+  if (o.orphanTol > 0){
+    const snap = Int32Array.from(m);
+    for (let y = 1; y < nrows - 1; y++){
+      for (let x = 1; x < ncols - 1; x++){
+        const i = y * ncols + x, c = snap[i];
+        if (c < 0) continue;
+        if (N8.some(([dy, dx]) => {
+          const v = snap[(y + dy) * ncols + x + dx];
+          return v === c || v < 0;
+        })) continue;
+        const [idx, n] = majority(snap, nrows, ncols, i);
+        if (n >= ORPHAN_VOTES && rgbDist(palette, c, idx) <= o.orphanTol){
+          m[i] = idx;
+          rep.orphans++;
+        }
+      }
+    }
+  }
+
+  // write back: empty cells that were background or clear stay as they were
+  const out = Int32Array.from(mapping);
+  const emptyValue = (o.keepBg && bgIdx !== null) ? bgIdx : CLEAR;
+  let changed = 0;
+  for (let i = 0; i < N; i++){
+    if (m[i] >= 0) out[i] = m[i];
+    else if (mapping[i] !== CLEAR && !(mask && mask[i])) out[i] = emptyValue;
+    if (out[i] !== mapping[i]) changed++;
+  }
+  rep.changed = changed;
+  return { mapping: out, report: rep };
+}
+
+/* -------------------------------------------------------------- background */
 
 function detectBackground(mapping, nrows, ncols){
   // transparent cells never count as the background color
@@ -587,6 +950,28 @@ function backgroundMask(mapping, nrows, ncols, bgIdx){
     }
   }
   return mask;
+}
+
+/* Flatten near-background shades that reach the border into the background
+ * index, in place. Returns the cells changed. */
+function absorbBackground(palette, mapping, nrows, ncols, tol){
+  const { idx, share } = detectBackground(mapping, nrows, ncols);
+  if (share < BG_SHARE) return 0;
+  const lab = oklab(palette), limit = tolD2(tol);
+  const near = new Uint8Array(palette.length / 3);
+  for (let k = 0; k < near.length; k++) near[k] = labD2(lab, k, lab, idx) <= limit ? 1 : 0;
+  const flat = new Int32Array(mapping.length);
+  for (let i = 0; i < flat.length; i++){
+    flat[i] = (mapping[i] !== CLEAR && near[mapping[i]]) ? idx : CLEAR;
+  }
+  const region = backgroundMask(flat, nrows, ncols, idx);
+  let changed = 0;
+  for (let i = 0; i < flat.length; i++){
+    if (!region[i]) continue;
+    if (mapping[i] !== idx) changed++;
+    mapping[i] = idx;
+  }
+  return changed;
 }
 
 function connectedRegions(mapping, nrows, ncols){
@@ -696,14 +1081,26 @@ function coloredRGBA(palette, mapping, nrows, ncols, bgMask){
   return rgba;
 }
 
-/* nearest-neighbor upscale to the source resolution (preview PNG) */
+/* nearest-neighbor upscale to the source resolution (preview PNG).
+ * Source indices are accumulated the way Pillow's resize does it (start at
+ * half a step, add one step per pixel), so the two agree on every pixel,
+ * also when a destination pixel center falls exactly on a cell boundary. */
+function nearestIndex(n, size){
+  const step = n / size, out = new Int32Array(size);
+  let at = step * 0.5;
+  for (let i = 0; i < size; i++){
+    out[i] = Math.min(n - 1, Math.floor(at));
+    at += step;
+  }
+  return out;
+}
+
 function scaleNearest(rgba, nrows, ncols, W, H){
   const out = new Uint8Array(W * H * 4);
+  const xs = nearestIndex(ncols, W), ys = nearestIndex(nrows, H);
   for (let y = 0; y < H; y++){
-    const sy = Math.min(nrows - 1, Math.floor((y + 0.5) * nrows / H));
     for (let x = 0; x < W; x++){
-      const sx = Math.min(ncols - 1, Math.floor((x + 0.5) * ncols / W));
-      const s = (sy * ncols + sx) * 4, t = (y * W + x) * 4;
+      const s = (ys[y] * ncols + xs[x]) * 4, t = (y * W + x) * 4;
       out[t] = rgba[s]; out[t+1] = rgba[s+1];
       out[t+2] = rgba[s+2]; out[t+3] = rgba[s+3];
     }
@@ -742,74 +1139,129 @@ function to2D(mapping, nrows, ncols){
   return rows;
 }
 
-/* Equivalent of the server's /analyze.
- * image: {width, height, data (RGBA bytes)}; opts: {name, colorTol, minScale, maxScale} */
-function analyzeImage(image, opts){
+function flatten(rows){
+  const nrows = rows.length, ncols = rows[0].length;
+  const mapping = new Int32Array(nrows * ncols);
+  for (let y = 0; y < nrows; y++)
+    for (let x = 0; x < ncols; x++) mapping[y * ncols + x] = rows[y][x];
+  return { mapping, nrows, ncols };
+}
+
+function paletteBytes(hexList){
+  const pal = new Uint8Array(hexList.length * 3);
+  hexList.forEach((h, i) => pal.set(unhex(h), i * 3));
+  return pal;
+}
+
+function paletteHex(palette){
+  const out = [];
+  for (let k = 0; k < palette.length / 3; k++){
+    out.push(hexc([palette[k*3], palette[k*3+1], palette[k*3+2]]));
+  }
+  return out;
+}
+
+/* Port of recover(): image -> {grid, rmse, palette, mapping}.
+ * opts: {colorTol, minScale, maxScale, maxColors, rare, bgTol} */
+function recover(image, opts){
   opts = opts || {};
   const colorTol = opts.colorTol !== undefined ? opts.colorTol : 18.0;
   const minScale = opts.minScale !== undefined ? opts.minScale : 4.0;
   const maxScale = opts.maxScale !== undefined ? opts.maxScale : 64.0;
-  const W = image.width, H = image.height;
-  let grid, rmse, palette, mapping;
-  const exact = exactGrid(image);
-  if (exact){
-    ({ grid, palette, mapping } = exact);
-    rmse = 0;
-  } else {
-    const rgb = rgbOf(image);
-    grid = detectGrid(rgb, minScale, maxScale);
-    grid.exact = false;
-    let cells;
-    ({ cells, rmse } = rectify(rgb, grid));
-    ({ palette, mapping } = buildPalette(cells, grid.nrows, grid.ncols, colorTol));
+  const maxColors = opts.maxColors || 0;
+  const rare = opts.rare !== undefined ? opts.rare : 3;
+  const bgTol = (opts.bgTol === undefined || opts.bgTol === null) ? colorTol : opts.bgTol;
+  let exact = exactGrid(image), found = null;
+  if (exact && exact.grid.sx === 1){
+    found = smearedGrid(image, minScale, maxScale);
+    if (found) exact = null;
   }
+  let grid, rmse, palette, mapping;
+  if (exact){
+    grid = exact.grid; rmse = 0;
+    palette = exact.palette; mapping = exact.mapping;
+  } else {
+    if (!found){
+      const g = detectGrid(image, minScale, maxScale);
+      found = Object.assign({ grid: g }, rectify(image, g));
+    }
+    grid = found.grid; rmse = found.rmse;
+    ({ palette, mapping } = buildPalette(found.cells, found.clear, grid.nrows, grid.ncols, colorTol));
+    if (rare > 0) ({ palette, mapping } = foldRare(palette, mapping, rare, colorTol));
+    if (bgTol > 0) absorbBackground(palette, mapping, grid.nrows, grid.ncols, bgTol);
+  }
+  if (maxColors > 0) ({ palette, mapping } = reducePalette(palette, mapping, maxColors));
+  if (!exact || maxColors > 0) ({ palette, mapping } = sortPalette(palette, mapping));
+  return { grid, rmse, palette, mapping };
+}
+
+/* Equivalent of the server's /analyze.
+ * image: {width, height, data (RGBA bytes)}; opts: recover()'s, plus name */
+function analyzeImage(image, opts){
+  opts = opts || {};
+  const { grid, rmse, palette, mapping } = recover(image, opts);
   const { idx: bgIdx, share } = detectBackground(mapping, grid.nrows, grid.ncols);
-  const transparent = share >= 0.3 ? bgIdx : null;
+  const transparent = share >= BG_SHARE ? bgIdx : null;
   const sortedX = Float64Array.from(grid.devX).sort();
   const sortedY = Float64Array.from(grid.devY).sort();
-  const K = palette.length / 3;
-  const palHex = [];
-  for (let k = 0; k < K; k++){
-    palHex.push(hexc([palette[k*3], palette[k*3+1], palette[k*3+2]]));
-  }
   return {
     name: opts.name || "dropped.png",
-    sourceW: W, sourceH: H,
-    ncols: grid.ncols, nrows: grid.nrows, exact: grid.exact,
+    sourceW: image.width, sourceH: image.height,
+    ncols: grid.ncols, nrows: grid.nrows, exact: !!grid.exact,
     cellW: Math.round(grid.sx * 100) / 100,
     cellH: Math.round(grid.sy * 100) / 100,
+    conf: grid.exact ? 1 : Math.round(grid.conf * 100) / 100,
     rmse: Math.round(rmse * 100) / 100,
     alignment: [Math.round(median(sortedX) * 100) / 100,
                 Math.round(median(sortedY) * 100) / 100],
     bgShare: Math.round(share * 1000) / 1000,
-    palette: palHex,
+    palette: paletteHex(palette),
     mapping: to2D(mapping, grid.nrows, grid.ncols),
     transparent,
   };
 }
 
+/* The cleanup pass on an editor/API state. palette: hex list, mapping: 2D
+ * rows, bgIdx: background palette index or null, opts: clean()'s.
+ * Returns {mapping (2D rows), report}. */
+function cleanCells(paletteHexList, rows, bgIdx, opts){
+  const { mapping, nrows, ncols } = flatten(rows);
+  const res = clean(mapping, nrows, ncols, paletteBytes(paletteHexList),
+                    Object.assign({}, opts || {}, { bgIdx }));
+  return { mapping: to2D(res.mapping, nrows, ncols), report: res.report };
+}
+
+/* Cap a state's palette at maxColors. Returns {palette (hex list), mapping
+ * (2D rows), remap}: remap[old index] = new index, -1 when merged away. */
+function reduceColors(paletteHexList, rows, maxColors){
+  const { mapping, nrows, ncols } = flatten(rows);
+  const res = reducePalette(paletteBytes(paletteHexList), mapping, maxColors);
+  // a merged-away color points at the color that took its cells
+  const remap = Array.from(res.remap);
+  for (let i = 0; i < mapping.length; i++){
+    if (mapping[i] !== CLEAR && remap[mapping[i]] === CLEAR) remap[mapping[i]] = res.mapping[i];
+  }
+  return { palette: paletteHex(res.palette), mapping: to2D(res.mapping, nrows, ncols), remap };
+}
+
 /* Equivalent of the server's /export.
  * state: {name, palette (hex list), mapping (2D rows), transparentOn,
  *         transparent, sourceW, sourceH}
+ * opts: {despeckleTol (default 60, 0 = any color)}
  * Returns strings/binary arrays; the caller turns them into files. */
-function exportArtifacts(state, despeckleSize){
+function exportArtifacts(state, despeckleSize, opts){
   despeckleSize = despeckleSize || 0;
-  const nrows = state.mapping.length, ncols = state.mapping[0].length;
-  let mapping = new Int32Array(nrows * ncols);
-  for (let y = 0; y < nrows; y++)
-    for (let x = 0; x < ncols; x++) mapping[y * ncols + x] = state.mapping[y][x];
-  const paletteFlat = new Uint8Array(state.palette.length * 3);
-  state.palette.forEach((h, i) => {
-    const [r, g, b] = unhex(h);
-    paletteFlat[i*3] = r; paletteFlat[i*3+1] = g; paletteFlat[i*3+2] = b;
-  });
+  const despeckleTol = opts && opts.despeckleTol !== undefined ? opts.despeckleTol : 60.0;
+  let { mapping, nrows, ncols } = flatten(state.mapping);
+  const paletteFlat = paletteBytes(state.palette);
   const transparent = (state.transparentOn && state.transparent !== null &&
                        state.transparent !== undefined) ? state.transparent : null;
 
   let removed = 0;
   if (despeckleSize > 1){
     const res = despeckle(mapping, nrows, ncols, despeckleSize,
-                          transparent !== null ? new Set([transparent]) : []);
+                          transparent !== null ? new Set([transparent]) : [],
+                          paletteFlat, despeckleTol);
     mapping = res.mapping;
     removed = res.removedRegions;
   }
@@ -843,12 +1295,14 @@ function exportArtifacts(state, despeckleSize){
 /* --------------------------------------------------------------- exports */
 
 const GridSprite = {
-  SEARCH_STEP, ALIGN_TOL, CLEAR, rint, roundHalfEven, percentile, median,
-  edgeProfile, findStrongPeaks, circularPhase, peakDeviations,
-  detectGrid, detectGridAxis, exactGrid, rgbOf, rectify, buildPalette, despeckle,
-  detectBackground, backgroundMask, connectedRegions, mesh,
+  CLEAR, CLEAN_DEFAULTS, rint, percentile, median,
+  edgeProfile, findStrongPeaks, spectrum, pickPeriod, fitLines, snapGrid,
+  detectGrid, exactGrid, smearedGrid, rectify, oklab, buildPalette,
+  paletteCounts, dropUnused, sortPalette, foldRare, reducePalette,
+  components, despeckle, clean,
+  detectBackground, backgroundMask, absorbBackground, connectedRegions, mesh,
   hexc, unhex, svgString, coloredRGBA, scaleNearest, paletteFiles,
-  analyzeImage, exportArtifacts,
+  recover, analyzeImage, cleanCells, reduceColors, exportArtifacts,
 };
 
 if (typeof module === "object" && module.exports) module.exports = GridSprite;

@@ -29,7 +29,7 @@ from PIL import Image
 
 import gridsprite as px
 
-API_VERSION = "1.0"
+API_VERSION = "1.1"
 MAX_BODY = 64 * 1024 * 1024      # 64 MB upload cap
 HEX_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
 OUT_DIR = "out"
@@ -76,6 +76,60 @@ def swaps_safe(pairs):
             raise ApiError(f"bad swap {s!r}; expected OLDHEX=NEWHEX "
                            f"(e.g. #ff0000=#00ff00)")
     return [px.parse_swap(s) for s in pairs]
+
+
+def recover_options(q):
+    """Query -> keyword arguments of px.recover."""
+    bg_tol = qget(q, "bg_tol")
+    return {"color_tol": qfloat(q, "color_tol", 18.0),
+            "min_scale": qfloat(q, "min_scale", 4.0),
+            "max_scale": qfloat(q, "max_scale", 64.0),
+            "max_colors": qint(q, "colors", 0),
+            "rare": qint(q, "rare", 3),
+            "bg_tol": None if bg_tol in (None, "") else qfloat(q, "bg_tol", 0.0)}
+
+
+def clean_options(q):
+    """Query -> keyword arguments of px.clean, or None when cleanup is off.
+    punch_bg=1 implies clean=1."""
+    punch = qbool(q, "punch_bg", False)
+    if not (qbool(q, "clean", False) or punch):
+        return None
+    d = px.CLEAN_DEFAULTS
+    return {"speck": qint(q, "speck", d["speck"]),
+            "gap": qint(q, "speck_gap", d["gap"]),
+            "pinhole": qint(q, "pinhole", d["pinhole"]),
+            "fringe": qint(q, "fringe", d["fringe"]),
+            "orphan_tol": qfloat(q, "orphan_tol", d["orphan_tol"]),
+            "punch_bg": punch}
+
+
+def despeckle_options(q):
+    """(size, tol): size 1 = off (0 is accepted as off too)."""
+    return max(qint(q, "despeckle", 0), 1), qfloat(q, "despeckle_tol", 60.0)
+
+
+def tidy(mapping, palette, bg_idx, keep_bg, despeckle, despeckle_tol, clean_opts):
+    """Despeckle and cleanup, in place. Returns (regions, cells, report|None)."""
+    regions = cells = 0
+    if despeckle > 1:
+        regions, cells = px.despeckle(
+            mapping, despeckle, palette=palette, tol=despeckle_tol,
+            skip_idx=(bg_idx,) if bg_idx is not None else ())
+    report = None
+    if clean_opts is not None:
+        report = px.clean(mapping, palette, bg_idx=bg_idx, keep_bg=keep_bg, **clean_opts)
+    return regions, cells, report
+
+
+def diff_png(palette, before, after, transparent_idx):
+    """Base64 PNG: before | after cleanup, changed cells in magenta."""
+    def mask(m):
+        return px.background_mask(m, transparent_idx) if transparent_idx is not None else None
+    d = px.diff_rgba(palette, before, after, mask(before), mask(after))
+    scale = max(1, 512 // max(d.shape[0], 1))
+    return b64_png(Image.fromarray(d).resize(
+        (d.shape[1] * scale, d.shape[0] * scale), Image.NEAREST))
 
 
 # ---------------------------------------------------------------- images/artifacts
@@ -156,17 +210,18 @@ def render_scale_float(q):
 
 # ---------------------------------------------------------------- core pipeline
 
-def run_pipeline(blob, color_tol, min_scale, max_scale):
-    """Common front half: image bytes -> (grid, cells, rmse, palette, mapping)."""
+def run_pipeline(blob, opts):
+    """Common front half: image bytes -> (grid, cells, rmse, palette, mapping).
+    opts: recover_options()."""
     img, fmt = decode_image(blob)
-    grid, cells, rmse, palette, mapping = px.recover(img, color_tol, min_scale, max_scale)
+    grid, cells, rmse, palette, mapping = px.recover(img, **opts)
     return img, fmt, grid, cells, rmse, palette, mapping
 
 
 def background_info(mapping, palette, keep_bg):
     """Detect + flood-fill the background. Returns (info, transparent_idx, mask)."""
     idx, share = px.detect_background(mapping)
-    detected = bool(share >= 0.3)
+    detected = bool(share >= px.BG_SHARE)
     info = {"index": int(idx), "hex": px.hexc(palette[idx]),
             "border_share": round(float(share), 4), "detected": detected,
             "transparent": False, "edge_cells": 0, "interior_kept": 0}
@@ -187,6 +242,7 @@ def grid_stats(grid, rmse):
     return {"rows": int(grid.nrows), "cols": int(grid.ncols), "exact": grid.exact,
             "cell_w": jf(grid.sx), "cell_h": jf(grid.sy),
             "phase_x": jf(grid.x0), "phase_y": jf(grid.y0),
+            "confidence": jf(grid.conf, 2),
             "align_x_median": jf(np.median(grid.score_x), 2),
             "align_x_max": jf(grid.score_x.max(), 2),
             "align_y_median": jf(np.median(grid.score_y), 2),
@@ -195,14 +251,12 @@ def grid_stats(grid, rmse):
 
 
 def analyze_payload(blob, name, q):
-    color_tol = qfloat(q, "color_tol", 18.0)
-    min_scale = qfloat(q, "min_scale", 4.0)
-    max_scale = qfloat(q, "max_scale", 64.0)
-    img, fmt, grid, _, rmse, palette, mapping = run_pipeline(
-        blob, color_tol, min_scale, max_scale)
+    img, fmt, grid, _, rmse, palette, mapping = run_pipeline(blob, recover_options(q))
     bg, _, _ = background_info(mapping, palette, keep_bg=True)
     counts = px.palette_counts(palette, mapping)
     return {
+        "warnings": px.advice(grid, bg["border_share"], bg["detected"],
+                              bg["interior_kept"]),
         "api": API_VERSION, "ok": True, "name": name, "format": fmt,
         "source": {"width": img.shape[1], "height": img.shape[0]},
         "grid": grid_stats(grid, rmse),
@@ -216,33 +270,29 @@ def analyze_payload(blob, name, q):
 
 
 def run_process(blob, name, q):
-    color_tol = qfloat(q, "color_tol", 18.0)
-    min_scale = qfloat(q, "min_scale", 4.0)
-    max_scale = qfloat(q, "max_scale", 64.0)
+    opts = recover_options(q)
+    color_tol = opts["color_tol"]
     keep_bg = qbool(q, "keep_bg", False)
-    despeckle = qint(q, "despeckle", 0)
-    if despeckle == 0:                    # accept CLI-style "1 = off" as off
-        despeckle = 1
+    despeckle, despeckle_tol = despeckle_options(q)
+    clean_opts = clean_options(q)
     swaps = qswaps(q)
     render_width = render_width_int(q)
     render_scale = render_scale_float(q)
     include_mapping = qbool(q, "include_mapping", True)
     save = qbool(q, "save", False)
 
-    img, fmt, grid, cells, rmse, palette, mapping = run_pipeline(
-        blob, color_tol, min_scale, max_scale)
-    bg, transparent_idx, bg_mask = background_info(mapping, palette, keep_bg)
-    if transparent_idx is None:
-        bg_mask = None      # keep_bg: detection stays report-only
-        remove_mask = None
-    else:
-        remove_mask = bg_mask
+    img, fmt, grid, cells, rmse, palette, mapping = run_pipeline(blob, opts)
+    bg, transparent_idx, _ = background_info(mapping, palette, keep_bg)
+    bg_idx = bg["index"] if bg["detected"] else None
 
-    removed_regions = removed_cells = 0
-    if despeckle > 1:
-        removed_regions, removed_cells = px.despeckle(
-            mapping, despeckle,
-            skip_idx=(transparent_idx,) if transparent_idx is not None else ())
+    before = mapping.copy()
+    removed_regions, removed_cells, cleanup = tidy(
+        mapping, palette, bg_idx, keep_bg, despeckle, despeckle_tol, clean_opts)
+    remove_mask = px.background_mask(mapping, transparent_idx) \
+        if transparent_idx is not None else None
+    if bg_idx is not None:          # cleanup may have changed the counts
+        bg["edge_cells"] = int(px.background_mask(mapping, bg_idx).sum())
+        bg["interior_kept"] = int((mapping == bg_idx).sum()) - bg["edge_cells"]
 
     applied = []
     if swaps:
@@ -252,11 +302,7 @@ def run_process(blob, name, q):
     regions = px.connected_regions(mapping)
     svg = px.svg_string(palette, rects, grid.ncols, grid.nrows,
                         transparent_idx=transparent_idx)
-
-    final = palette[np.maximum(mapping, 0)]
-    far = ((np.abs(final - cells) > max(24, color_tol)).any(axis=2)
-           & (mapping != px.CLEAR) & (True if remove_mask is None else ~remove_mask))
-    lossy = float(far.mean())
+    lossy = px.fidelity(palette, mapping, cells, remove_mask, color_tol)
 
     # background hex may have been swapped; re-derive from the index
     if transparent_idx is not None:
@@ -270,11 +316,13 @@ def run_process(blob, name, q):
     out = {
         "api": API_VERSION, "ok": True, "name": name, "format": fmt,
         "source": {"width": src_w, "height": src_h},
-        "options": {"color_tol": color_tol, "min_scale": min_scale,
-                    "max_scale": max_scale, "keep_bg": keep_bg,
-                    "despeckle": max(despeckle, 1),
-                    "swaps": [{"from": "#" + o, "to": "#" + n}
-                              for (o, n) in applied],
+        "options": {"color_tol": color_tol, "min_scale": opts["min_scale"],
+                    "max_scale": opts["max_scale"], "colors": opts["max_colors"] or None,
+                    "rare": opts["rare"], "bg_tol": opts["bg_tol"],
+                    "keep_bg": keep_bg,
+                    "despeckle": despeckle, "despeckle_tol": despeckle_tol,
+                    "clean": clean_opts,
+                    "swaps": [{"from": o, "to": n} for (o, n) in applied],
                     "transparent": transparent_idx,
                     "render_width": render_width or None,
                     "render_scale": render_scale or None},
@@ -285,6 +333,10 @@ def run_process(blob, name, q):
                   "despeckled_regions": removed_regions,
                   "despeckled_cells": removed_cells,
                   "fidelity_delta": round(lossy, 4)},
+        "cleanup": cleanup,
+        "warnings": px.advice(grid, bg["border_share"], transparent_idx is not None,
+                              bg["interior_kept"], cleanup,
+                              bool(clean_opts and clean_opts["punch_bg"])),
         "artifacts": {},
     }
     if include_mapping:
@@ -295,6 +347,8 @@ def run_process(blob, name, q):
     artifacts = {"svg": svg,
                  "png": native_b64,
                  "png_rendered": rendered_b64,
+                 "png_diff": diff_png(palette, before, mapping, transparent_idx)
+                 if qbool(q, "diff", False) else None,
                  "palette_json": json.dumps(
                      palette_document(palette, mapping, transparent_idx),
                      indent=2)}
@@ -332,9 +386,9 @@ def save_process(base, svg, palette, mapping, bg_mask, transparent_idx,
 
 
 def run_render(body, q):
-    despeckle = qint(q, "despeckle", 0)
-    if despeckle == 0:
-        despeckle = 1
+    despeckle, despeckle_tol = despeckle_options(q)
+    clean_opts = clean_options(q)
+    max_colors = qint(q, "colors", 0)
     render_width = render_width_int(q)
     render_scale = render_scale_float(q)
     save = qbool(q, "save", False)
@@ -368,6 +422,19 @@ def run_render(body, q):
         raise ApiError("'transparent' must be an integer index or null")
     if transparent is not None and not 0 <= transparent < len(palette):
         raise ApiError("'transparent' index out of range")
+    if max_colors > 0:
+        # a merged-away background color follows the color that took its cells
+        was_bg = mapping == transparent if transparent is not None else None
+        palette, mapping, remap = px.reduce_palette(palette, mapping, max_colors)
+        if transparent is not None:
+            transparent = int(remap[transparent])
+            if transparent < 0:
+                transparent = int(mapping[was_bg][0]) if was_bg.any() else None
+
+    # despeckle and cleanup see the colors as sent; swaps recolor afterwards
+    before = mapping.copy()
+    removed_regions, removed_cells, cleanup = tidy(
+        mapping, palette, transparent, False, despeckle, despeckle_tol, clean_opts)
     bg_mask = None
     if transparent is not None:
         bg_mask = px.background_mask(mapping, int(transparent))
@@ -377,12 +444,6 @@ def run_render(body, q):
         if not isinstance(data["swaps"], (list, tuple)):
             raise ApiError("'swaps' must be a list of OLD=NEW strings")
         palette, applied = px.apply_swaps(palette, swaps_safe(data["swaps"]))
-
-    removed_regions = removed_cells = 0
-    if despeckle > 1:
-        removed_regions, removed_cells = px.despeckle(
-            mapping, despeckle,
-            skip_idx=(transparent,) if transparent is not None else ())
 
     rects = px.mesh(mapping, free_mask=bg_mask)
     regions = px.connected_regions(mapping)
@@ -396,12 +457,16 @@ def run_render(body, q):
         "api": API_VERSION, "ok": True, "name": data.get("name", "render"),
         "grid": {"rows": mapping.shape[0], "cols": mapping.shape[1]},
         "palette": [px.hexc(v) for v in palette],
-        "swaps_applied": [{"from": "#" + o, "to": "#" + n} for o, n in applied],
+        "swaps_applied": [{"from": o, "to": n} for o, n in applied],
         "transparent": transparent,
+        "mapping": mapping.tolist(),
         "stats": {"rects": len(rects), "regions": regions,
                   "despeckled_regions": removed_regions,
                   "despeckled_cells": removed_cells},
+        "cleanup": cleanup,
         "artifacts": {"svg": svg, "png": native_b64, "png_rendered": rendered_b64,
+                      "png_diff": diff_png(palette, before, mapping, transparent)
+                      if qbool(q, "diff", False) else None,
                       "palette_json": json.dumps(
                           palette_document(palette, mapping, transparent),
                           indent=2)},
@@ -427,58 +492,77 @@ def run_render(body, q):
     return out
 
 
+RECOVER_PARAMS = {
+    "color_tol": "float, palette merge tolerance in perceptual (OKLab) units (default 18; higher = fewer colors)",
+    "colors": "int, cap the palette at N colors by merging the closest pairs (default 0 = no cap)",
+    "rare": "int, fold colors used by at most N cells into a near color (default 3, 0 = off)",
+    "bg_tol": "float, near-background shades within this tolerance are removed with the background (default color_tol, 0 = off)",
+    "min_scale": "float, smallest expected cell size in px (default 4)",
+    "max_scale": "float, largest expected cell size in px (default 64)",
+}
+TIDY_PARAMS = {
+    "despeckle": "int, recolor connected color regions smaller than N cells to the color around them (1 or 0 = off, try 2-5)",
+    "despeckle_tol": "float, despeckle only recolors to a color within this RGB distance, so contrasting details survive (default 60, 0 = any color)",
+    "clean": "1 for the cleanup pass: stray specks, background halo, pinholes, near-shade orphan cells",
+    "speck": "clean: largest stray island to remove (default 3, 0 = off)",
+    "speck_gap": "clean: keep small islands within this many cells of the sprite (default 2)",
+    "pinhole": "clean: largest enclosed hole to fill (default 2, 0 = off)",
+    "fringe": "clean: largest light halo blob on the silhouette edge to fix (default 3, 0 = off)",
+    "orphan_tol": "clean: RGB distance for orphan-cell fixes (default 40, 0 = off)",
+    "punch_bg": "1 to also clear enclosed regions of the background color (implies clean=1)",
+    "diff": "1 to return artifacts.png_diff",
+}
+
+
 def capabilities_payload():
     return {
         "api": API_VERSION,
         "name": "Gridsprite",
-        "description": "Recovers true pixel-art structure from upscaled or "
-                       "smeared images: detects the pixel grid, rectifies "
-                       "cells, quantizes a palette, meshes maximal "
-                       "rectangles, and emits crisp SVG + PNG. Solid "
-                       "backgrounds are made transparent with an "
+        "description": "Recovers true pixel-art structure from upscaled, "
+                       "smeared or AI-generated images: detects the pixel "
+                       "grid, takes one color per cell, quantizes a "
+                       "perceptual (OKLab) palette, and emits crisp SVG + "
+                       "PNG. Solid backgrounds are made transparent with an "
                        "edge-connected flood fill (interior islands of the "
-                       "same color are kept). Clean pixel art (<=256 colors, "
-                       "binary alpha, even square blocks) is read exactly "
-                       "instead; its clear pixels map to -1.",
+                       "same color are kept). clean=1 removes stray specks "
+                       "and background halo, fills pinholes and fixes "
+                       "near-shade orphan cells. Clean pixel art (<=256 "
+                       "colors, binary alpha, even square blocks) is read "
+                       "exactly instead; its clear pixels map to -1.",
         "endpoints": {
             "GET /api/v1/capabilities": "this document",
             "POST /api/v1/analyze": {
                 "body": "raw image bytes (PNG/JPEG/WebP); or ?name=<file> in query",
-                "returns": "grid, palette, mapping, background report, shape stats",
-                "params": {
-                    "color_tol": "float 0-100, palette merge tolerance (default 18)",
-                    "min_scale": "float, smallest expected cell size in px (default 4)",
-                    "max_scale": "float, largest expected cell size in px (default 64)",
-                },
+                "returns": "grid, palette, mapping, background report, shape stats, warnings",
+                "params": RECOVER_PARAMS,
             },
             "POST /api/v1/process": {
                 "body": "raw image bytes (PNG/JPEG/WebP); or ?name=<file> in query",
                 "returns": {"artifacts.svg": "SVG text (inline, readable)",
                             "artifacts.png": "base64 PNG at native grid size (alpha when bg removed)",
                             "artifacts.png_rendered": "base64 PNG resized with render_width/render_scale, or null",
-                            "artifacts.palette_json": "stringified palette document"},
-                "params": {
-                    "color_tol": "palette merge tolerance (default 18)",
-                    "min_scale": "smallest expected cell size px (default 4)",
-                    "max_scale": "largest expected cell size px (default 64)",
+                            "artifacts.png_diff": "base64 PNG, before | after despeckle/cleanup with changed cells in magenta (diff=1), or null",
+                            "artifacts.palette_json": "stringified palette document",
+                            "cleanup": "what clean=1 changed: specks, fringe, pinholes, orphans, punched, changed; or null",
+                            "warnings": "list of plain-language hints, each naming the option to try; empty when nothing looks off"},
+                "params": dict(RECOVER_PARAMS, **TIDY_PARAMS, **{
                     "keep_bg": "1 to keep the background color opaque (default 0 = removed)",
-                    "despeckle": "int, drop connected color regions smaller than N cells (1 or 0 = off, try 2-5)",
                     "swap": "repeatable OLDHEX=NEWHEX, recolor palette entries, e.g. swap=#ff0000=#00ff00",
                     "render_width": "int, additionally render the PNG at this exact pixel width (nearest-neighbor)",
                     "render_scale": "float, alternatively upscale by this multiplier (render_width wins if missing)",
                     "include_mapping": "0 to omit mapping/palette_document (default 1)",
                     "save": "1 to also write artifacts into the server out/ folder; fetch via /api/v1/download",
-                },
+                }),
             },
             "POST /api/v1/render": {
                 "body": "JSON {palette:[\"#hex\"], mapping:[[idx]], transparent: idx|null, swaps:[\"old=new\"]}",
-                "returns": "svg + png for a (possibly edited) palette/mapping, round-tripping /analyze",
-                "params": {
-                    "despeckle": "int (default off)",
+                "returns": "svg + png + the resulting mapping for a (possibly edited) palette/mapping, round-tripping /analyze",
+                "params": dict(TIDY_PARAMS, **{
+                    "colors": "int, cap the palette at N colors by merging the closest pairs (default 0 = no cap)",
                     "render_width": "int px width for an additional upscale",
                     "render_scale": "float multiplier alternative",
                     "save": "1 to write into out/",
-                },
+                }),
             },
             "GET /api/v1/download?f=name": "download a file written via save=1 (out/ only)",
             "GET /health": "liveness: {ok: true}",
@@ -488,7 +572,9 @@ def capabilities_payload():
         "background_rule": "Background = dominant color on the border ring "
                            "(>=30% share). It is made transparent only where "
                            "4-connected to the border; interior islands of "
-                           "the same color stay opaque.",
+                           "the same color stay opaque (punch_bg=1 clears "
+                           "them too). Near-background shades that reach the "
+                           "border are flattened into it (bg_tol).",
         "limits": {"max_body_bytes": MAX_BODY, "bind": "127.0.0.1 by default"},
     }
 

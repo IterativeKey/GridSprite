@@ -14,11 +14,16 @@ Gridsprite takes upscaled, anti-aliased or JPEG-smeared pixel art and recovers t
 
 Clean pixel art skips steps 1–3. This means at most 256 colors, every pixel fully opaque or fully clear, drawn in even square blocks, at its true size or as a crisp nearest-neighbor upscale. Gridsprite reads it exactly: same colors, same transparency, one cell per art pixel. Everything else goes through the full pipeline:
 
-1. **Grid detection:** finds the largest cell size whose edges all line up, so an 8px sub-phase never beats the real 16px grid.
-2. **Rectification:** takes each cell's dominant color from its center, ignoring anti-aliasing halos.
-3. **Palette quantization:** merges near-identical colors (tolerance 18 by default).
-4. **Background removal:** makes the border color transparent only where it touches the edge, so white eyes on a white background stay white.
-5. **SVG meshing:** merges cells into as few rectangles as possible, with one `<g fill="#hex">` group per color. To recolor, edit a single `fill`.
+1. **Grid detection:** scores every cell size by how well the image's edge lines share one phase, takes the largest size that fits (so an 8px sub-grid never beats the real 16px grid), refines it by least squares and snaps it to an even split of the image. Reports a confidence from 0 to 1.
+2. **Rectification:** one color per cell, from the cell's center. A color shared by half the pixels is taken exactly; a noisy cell (JPEG, blur) gets the average of its main cluster, without the anti-aliasing halo. Mostly transparent cells stay transparent.
+3. **Palette quantization:** merges near-identical colors in OKLab, so the tolerance (18 by default) means the same in darks, lights and across hues. Colors used by three cells or fewer fold into a near color; `--colors N` caps the palette.
+4. **Background removal:** makes the border color transparent only where it touches the edge, so white eyes on a white background stay white. Near-background shades that reach the border go with it.
+5. **Cleanup** (`--clean`): removes stray specks and background halo, fills pinholes and recolors off-shade orphan cells. Contrasting details such as eye highlights are kept. `--diff` writes a before/after image with the changed cells in magenta.
+6. **SVG meshing:** merges cells into as few rectangles as possible, with one `<g fill="#hex">` group per color. To recolor, edit a single `fill`.
+
+Every result comes with plain-language warnings when something looks off (a low grid confidence, non-square cells, a background that only covers part of the border), each naming the option to try.
+
+Not recovered reliably: art resampled smoothly by a large factor with a wide kernel (bilinear ×16, Lanczos ×12). Every edge is then smeared over a whole cell and no longer peaks on the cell boundary.
 
 ## Usage
 
@@ -30,11 +35,11 @@ python3 -m venv .venv && .venv/bin/pip install numpy pillow
 
 | Tool | Command |
 |---|---|
-| CLI | `.venv/bin/python gridsprite.py sample_1.png -o out [--keep-bg] [--despeckle N] [--swap '#old=#new']` |
-| Editor (global/region recoloring; rectangle select; brush, fill, erase and pick tools; zoom and pan; pixel grid; undo, themes) | open `docs/index.html`, or serve `docs/` (see [Static site](#static-site)) |
+| CLI | `.venv/bin/python gridsprite.py sample_1.png -o out [--clean] [--punch-bg] [--colors N] [--diff] [--keep-bg] [--despeckle N] [--swap '#old=#new']` |
+| Editor (global/region recoloring; rectangle select; brush, fill, erase and pick tools; one-click cleanup and color reduction; zoom and pan; pixel grid; undo, themes) | open `docs/index.html`, or serve `docs/` (see [Static site](#static-site)) |
 | HTTP API for scripts and agents ([API.md](API.md)) | `.venv/bin/python gridsprite_api.py` → http://127.0.0.1:8643 |
 
-The CLI processes every image in the current directory when you don't name any files.
+The CLI processes every image in the current directory when you don't name any files. `gridsprite.py --help` lists every option.
 
 The API listens on localhost only. To use it from other devices on your network, add `--host 0.0.0.0`. Anyone on that network can then use it.
 
@@ -42,12 +47,16 @@ The API listens on localhost only. To use it from other devices on your network,
 
 `docs/` is the editor with the pipeline ported to dependency-free JavaScript. It's served by GitHub Pages from `main` → `/docs` and also works from `file://`.
 
-To check that the JS port matches the Python pipeline byte-for-byte on every `sample_*.png`:
+## Tests
 
 ```bash
+.venv/bin/python tools/test_recovery.py
+# → 53/53 checks passed
 .venv/bin/python tools/validate_static.py && node tools/validate_static.mjs
-# → 172/172 checks passed — equivalence verified
+# → 543/543 checks passed — equivalence verified
 ```
+
+`test_recovery.py` checks results against ground truth: synthetic sprites with a known grid, damaged the way real inputs are (blur, JPEG, noise, an offset canvas, a non-integer cell size, real alpha), must come back with the right cells; the samples must come back 64×64; the cleanup passes must fix planted defects and keep planted details. `validate_static.*` then checks that the JavaScript port gives the same results as the Python pipeline on the samples and on generated fixtures.
 
 ## License
 

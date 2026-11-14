@@ -1,7 +1,8 @@
 // tools/validate_static.mjs — run the JS port on the same inputs the Python
 // reference (tools/validate_static.py) dumped, compare every derived value:
 // grid params, palette, cell mapping, rect mesh, region count, SVG text,
-// palette files, native RGBA and preview RGBA.
+// palette files, native RGBA and preview RGBA, and the cleanup, despeckle
+// and palette-reduction results.
 //
 // usage: node tools/validate_static.mjs [outdir]
 import { createRequire } from "module";
@@ -88,9 +89,12 @@ for (const f of expFiles){
     `${res.transparent} vs ${exp.transparent}`);
   check("exact", res.exact === exp.exact, `${res.exact} vs ${exp.exact}`);
   if (!exp.exact){
-    const g = GS.detectGrid(GS.rgbOf(img), 4.0, 64.0);
-    check("x0", near(g.x0, exp.x0, 5e-3), `${g.x0} vs ${exp.x0}`);
-    check("y0", near(g.y0, exp.y0, 5e-3), `${g.y0} vs ${exp.y0}`);
+    const g = GS.detectGrid(img, 4.0, 64.0);
+    check("x0", near(g.x0, exp.x0, 1e-9), `${g.x0} vs ${exp.x0}`);
+    check("y0", near(g.y0, exp.y0, 1e-9), `${g.y0} vs ${exp.y0}`);
+    check("step", near(g.sx, exp.sx, 1e-9) && near(g.sy, exp.sy, 1e-9),
+      `${g.sx}x${g.sy} vs ${exp.sx}x${exp.sy}`);
+    check("conf", near(g.conf, exp.conf, 1e-9), `${g.conf} vs ${exp.conf}`);
   }
   check("palette", eqJson(res.palette, exp.palette),
     `${res.palette.length} vs ${exp.palette.length} colors` +
@@ -103,6 +107,29 @@ for (const f of expFiles){
       const i = got.findIndex((v, j) => v !== exp.mapping[j]);
       return i < 0 ? "" : `first diff at cell ${i}: ${got[i]} vs ${exp.mapping[i]}`;
     })());
+  }
+
+  // ---- cleanup, despeckle, palette reduction
+  const firstDiff = (got, want) => {
+    const i = got.findIndex((v, j) => v !== want[j]);
+    return i < 0 ? "" : `first diff at cell ${i}: ${got[i]} vs ${want[i]}`;
+  };
+  {
+    const c = GS.cleanCells(res.palette, res.mapping, exp.transparent, {});
+    check("clean", eqJson(c.mapping.flat(), exp.cleaned), firstDiff(c.mapping.flat(), exp.cleaned));
+    check("cleanReport", eqJson(c.report, exp.cleanReport),
+      `${JSON.stringify(c.report)} vs ${JSON.stringify(exp.cleanReport)}`);
+    const flat = Int32Array.from(res.mapping.flat());
+    const pal = Uint8Array.from(res.palette.flatMap(h => GS.unhex(h)));
+    const d = GS.despeckle(flat, res.nrows, res.ncols, 3,
+                           exp.transparent !== null ? [exp.transparent] : [], pal, 60.0);
+    check("despeckle", eqJson(Array.from(d.mapping), exp.despeckled),
+      firstDiff(Array.from(d.mapping), exp.despeckled));
+    const r = GS.reduceColors(res.palette, res.mapping, 6);
+    check("reduce palette", eqJson(r.palette, exp.reducedPalette),
+      `${r.palette} vs ${exp.reducedPalette}`);
+    check("reduce mapping", eqJson(r.mapping.flat(), exp.reducedMapping),
+      firstDiff(r.mapping.flat(), exp.reducedMapping));
   }
 
   // ---- export equivalence

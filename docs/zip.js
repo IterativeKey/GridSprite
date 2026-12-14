@@ -47,8 +47,8 @@ function makeZip(entries){
       ...u16(dosTime), ...u16(dosDate),
       ...u32(crc), ...u32(size), ...u32(size),
       ...u16(nameBytes.length), 0x00, 0x00,
-      ...nameBytes, ...data,
-    ]);
+      ...nameBytes,
+    ],data);
 
     centralParts.push([
       0x50, 0x4B, 0x01, 0x02,             // central directory header
@@ -82,6 +82,7 @@ function makeZip(entries){
 
   const allParts = [...localParts, ...centralParts, end];
   const total = allParts.reduce((n, p) => n + p.length, 0);
+  if(entries.length>65535||total>0xffffffff)throw Error("ZIP too large");
   const out = new Uint8Array(total);
   let at = 0;
   for (const p of allParts){ out.set(p, at); at += p.length; }

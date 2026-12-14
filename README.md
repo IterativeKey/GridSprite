@@ -10,6 +10,17 @@ Gridsprite takes upscaled, anti-aliased or JPEG-smeared pixel art and recovers t
 
 ![Smeared input (left) and recovered sprite (right)](assets/hero.png)
 
+## Browser studio
+
+[Editor guide](STUDIO.md) · [Open locally](docs/index.html)
+
+- Preview alternative grids, calibrate cell dimensions and origin, correct perspective and compare against the source.
+- Draw on layers, transform selections, create outlines, remap shared palettes and save portable projects.
+- Split sprite sheets, edit animation frames and export GIF, APNG, atlas metadata or deduplicated tiles.
+- Check suspect pixels, run batch recipes and download the results in one ZIP.
+
+These additions are in the browser editor. The Python CLI, HTTP API and default recovery pipeline retain their existing behavior.
+
 ## How it works
 
 Clean pixel art skips steps 1–3. This means at most 256 colors, every pixel fully opaque or fully clear, drawn in even square blocks, at its true size or as a crisp nearest-neighbor upscale. Gridsprite reads it exactly: same colors, same transparency, one cell per art pixel. Everything else goes through the full pipeline:
@@ -23,7 +34,7 @@ Clean pixel art skips steps 1–3. This means at most 256 colors, every pixel fu
 
 Every result comes with plain-language warnings when something looks off (a low grid confidence, non-square cells, a background that only covers part of the border), each naming the option to try.
 
-Not recovered reliably: art resampled smoothly by a large factor with a wide kernel (bilinear ×16, Lanczos ×12). Every edge is then smeared over a whole cell and no longer peaks on the cell boundary.
+Automatic grid detection remains unreliable for art resampled smoothly by a large factor with a wide kernel (bilinear ×16, Lanczos ×12). Every edge is then smeared over a whole cell and no longer peaks on the cell boundary.
 
 ## Usage
 
@@ -48,6 +59,8 @@ The API listens on localhost only. To use it from other devices on your network,
 `docs/` is the editor with the pipeline ported to dependency-free JavaScript. It's served by GitHub Pages from `main` → `/docs` and also works from `file://`.
 
 ## Tests
+
+The [studio tests](STUDIO.md#offline-use-and-development) cover browser workflows, exports and the optional recovery tools. Run the original recovery and cross-language parity checks below.
 
 ```bash
 .venv/bin/python tools/test_recovery.py

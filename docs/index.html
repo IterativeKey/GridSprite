@@ -478,12 +478,14 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
   * { animation: none !important; transition: none !important; }
 }
 </style>
+<link rel="stylesheet" href="studio.css">
+<link rel="manifest" href="manifest.webmanifest">
 </head>
 <body>
 
 <header class="topbar">
   <div class="brand">grid<b>sprite</b></div>
-  <div class="tagline">recovers pixel grids &amp; quantized palettes — runs entirely in your browser, nothing is uploaded</div>
+  <div class="tagline">recover pixel grids, edit sprites &amp; build animations — runs entirely in your browser, nothing is uploaded</div>
   <div class="spacer"></div>
   <button class="btn" id="themeBtn" type="button" aria-label="Switch color theme">Light theme</button>
 </header>
@@ -492,15 +494,17 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
   <aside class="sidebar">
     <section class="card">
       <h2 class="card-title">Files <button class="linkbtn" id="clearFiles" type="button">Clear</button></h2>
-      <button id="drop" type="button">Drop images here<span>or click to browse</span></button>
-      <input type="file" id="fileinput" multiple accept="image/*" hidden>
+      <button id="drop" type="button">Drop images or projects<span>or click to browse</span></button>
+      <input type="file" id="fileinput" multiple accept="image/*,.gridsprite" hidden>
       <div id="files" class="filelist"></div>
     </section>
+    <div id="studio"></div>
   </aside>
 
   <section class="stage" id="stage">
     <div id="editor" hidden>
       <div class="stagebar">
+        <button class="btn sm" id="undo" disabled>Undo</button><button class="btn sm" id="redo" disabled>Redo</button>
         <div id="stats" class="stats"></div>
         <div class="spacer"></div>
         <div class="viewbg" title="Background shown behind transparent cells (display only, exports stay transparent)">
@@ -550,7 +554,7 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
         <button class="btn primary" id="exportBtn" type="button">Export this file</button>
         <button class="btn" id="exportAll" type="button">Export all</button>
       </div>
-      <div class="exports" id="exports"></div>
+      <div id="outputOptions"></div><div class="exports" id="exports"></div>
     </section>
 
     <section class="card">
@@ -568,12 +572,12 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
         <label><input type="radio" name="conn" value="4" checked>4-connected</label>
         <label><input type="radio" name="conn" value="8">8-connected</label>
       </div>
-      <p class="tip" id="tip"></p>
+      <p class="tip" id="tip"></p><div id="brushTools"></div>
     </section>
 
     <section class="card">
       <h2 class="card-title">Palette <span class="count" id="pcount"></span></h2>
-      <div class="palette" id="palette"></div>
+      <div id="paletteTools"></div><div class="palette" id="palette"></div>
       <div class="presets" id="presets"></div>
       <div class="row">
         <input type="color" class="colorwell" id="custom" value="#7e8c54" aria-label="Custom color">
@@ -626,9 +630,7 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
         </select>
         <span class="muted-note">cells</span>
       </div>
-      <div class="row">
-        <button class="btn" id="undo" type="button">Undo <kbd>⌘Z</kbd></button>
-      </div>
+
     </section>
   </aside>
 </main>
@@ -639,6 +641,13 @@ canvas { display: block; image-rendering: pixelated; touch-action: none; }
 <script src="pipeline.js"></script>
 <script src="zip.js"></script>
 <script src="png.js"></script>
+<script src="studio-core.js"></script>
+<script src="animation.js"></script>
 <script src="app.js"></script>
+<script src="studio.js"></script>
+<script src="recovery.js"></script>
+<script src="palette.js"></script>
+<script src="frames.js"></script>
+<script src="project.js"></script>
 </body>
 </html>

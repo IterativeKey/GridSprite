@@ -1,0 +1,143 @@
+.studio {
+  font-size: 12px;
+  margin-top: 10px;
+  min-width: 0;
+}
+.studio summary {
+  cursor: pointer;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--fg);
+  padding: 5px 0;
+}
+.studio[open] summary {
+  color: var(--accent-strong);
+}
+.studio .row {
+  gap: 6px;
+  margin: 9px 0;
+  flex-wrap: wrap;
+}
+.studio label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 12px;
+}
+.studio :is(input:not([type="checkbox"], [type="range"]), select, textarea) {
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--fg);
+  border-radius: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+}
+.studio input[type="number"] {
+  width: 64px;
+}
+.studio :is(input[type="range"], textarea, canvas) {
+  width: 100%;
+}
+.studio canvas {
+  object-fit: contain;
+  max-height: 230px;
+  background: var(--surface-2);
+}
+.studio p {
+  line-height: 1.5;
+  color: var(--muted);
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.studio .btn {
+  white-space: normal;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.studio input[type="file"] {
+  width: 100%;
+}
+.studio textarea {
+  resize: vertical;
+}
+.stagebar {
+  flex-wrap: wrap;
+}
+.pchip.locked {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+#targetChips {
+  display: flex;
+  flex-wrap: wrap;
+  max-height: 100px;
+  overflow: auto;
+}
+#targetChips span {
+  width: 16px;
+  height: 16px;
+}
+#navigator {
+  cursor: crosshair;
+}
+#studio:empty,
+.studio:not([open]) > *:not(summary) {
+  display: none;
+}
+#studio .card {
+  padding: 10px 13px;
+}
+#frameList {
+  width: 100%;
+}
+@media (max-width: 1120px) {
+  #studio {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+    gap: 6px;
+    align-items: start;
+  }
+}
+.sidebar,
+.tools,
+.stage,
+.tools .card {
+  min-width: 0;
+}
+@media (max-width: 780px) {
+  main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tools {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #studio {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #studio details[open] {
+    grid-column: 1/-1;
+  }
+  #studio .card {
+    margin: 0;
+    padding: 6px 8px;
+  }
+}
+#studio .card + .card {
+  margin-top: 7px;
+}
+.studio .row:empty {
+  display: none;
+}
+.studio canvas[hidden] {
+  display: none;
+}
+@media (max-width: 780px) {
+  #studio .card + .card {
+    margin-top: 0;
+  }
+}

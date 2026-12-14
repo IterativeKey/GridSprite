@@ -253,6 +253,28 @@ function lineConfidence(pos, amps, step, origin){
   return Math.sqrt(s * s + c * c) / w;
 }
 
+// Rank full-canvas square grids by support from edge peaks on both axes.
+function gridCandidates(image,minScale=4,maxScale=64){
+  const span=Math.max(image.width,image.height);
+  const axes=[1,0].map(axis=>findStrongPeaks(edgeProfile(image,axis)));
+  if(axes.some(a=>a.pos.length<2))return [];
+  const [x,y]=axes.map(a=>spectrum(a.pos,a.amps,minScale,maxScale,span));
+  const scores=x.score.map((v,i)=>Math.min(v,y.score[i]));
+  const peaks=[];
+  scores.forEach((score,i)=>{
+    if(score<.15||score<(scores[i-1]??0)||score<=(scores[i+1]??0))return;
+    const f=x.f0+i*x.df;
+    const ncols=Math.round(image.width*f),nrows=Math.round(image.height*f);
+    if(ncols&&nrows&&ncols*nrows<=1048576)peaks.push({ncols,nrows,score});
+  });
+  const choices=[];
+  for(const p of peaks.sort((a,b)=>b.score-a.score)){
+    if(!choices.some(q=>Math.abs(q.ncols-p.ncols)<2&&Math.abs(q.nrows-p.nrows)<2))choices.push(p);
+    if(choices.length===5)break;
+  }
+  return choices;
+}
+
 function detectGrid(image, minScale, maxScale){
   const W = image.width, H = image.height;
   const axes = [];
@@ -1002,7 +1024,7 @@ function connectedRegions(mapping, nrows, ncols){
 
 /* --------------------------------------------------------------- meshing */
 
-function mesh(mapping, nrows, ncols, freeMask){
+function mesh(mapping, nrows, ncols, freeMask, style){
   // free = all cells, minus transparent ones and free_mask cells (background)
   const free = new Uint8Array(nrows * ncols);
   for (let i = 0; i < free.length; i++){
@@ -1015,9 +1037,9 @@ function mesh(mapping, nrows, ncols, freeMask){
       if (!free[i]) continue;
       const c = mapping[i];
       let w = 1;
-      while (x + w < ncols && free[y * ncols + x + w] && mapping[y * ncols + x + w] === c) w++;
+      while (style !== "Cells" && x + w < ncols && free[y * ncols + x + w] && mapping[y * ncols + x + w] === c) w++;
       let h = 1;
-      grow: while (y + h < nrows){
+      grow: while (style !== "Rows" && style !== "Cells" && y + h < nrows){
         for (let k = 0; k < w; k++){
           const j = (y + h) * ncols + x + k;
           if (!free[j] || mapping[j] !== c) break grow;
@@ -1162,6 +1184,52 @@ function paletteHex(palette){
   return out;
 }
 
+// At a bilinearly resized cell center, the nearest source samples can still
+// contain neighboring colors. Invert this small tridiagonal mixing matrix
+// along each axis. The two passes are separable. Skip partially clear art.
+function unmixCenters(image, grid, result){
+  if (result.clear.some(Boolean) || Math.min(grid.sx, grid.sy) < 3) return;
+  const {ncols:w,nrows:h}=grid;
+  const values=new Float64Array(w*h*3);
+  function weights(n,origin,step,limit){
+    return Array.from({length:n},(_,i)=>{
+      const center=origin+(i+.5)*step-.5;
+      const lo=Math.floor(center), t=center-lo;
+      const a=Math.max(0,Math.min(limit-1,lo)),b=Math.max(0,Math.min(limit-1,lo+1));
+      const leak=a===b?0:t*(1-t)/step;
+      return {a,b,t,left:i?leak:0,right:i<n-1?leak:0};
+    });
+  }
+  const xs=weights(w,grid.x0,grid.sx,image.width),ys=weights(h,grid.y0,grid.sy,image.height);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const u=xs[x],v=ys[y];
+    for(const [i,wx] of [[u.a,1-u.t],[u.b,u.t]]){
+      for(const [j,wy] of [[v.a,1-v.t],[v.b,v.t]]){
+        const p=(j*image.width+i)*4;
+        if(image.data[p+3]!==255)return;
+        for(let k=0;k<3;k++)values[3*(y*w+x)+k]+=wx*wy*image.data[p+k];
+      }
+    }
+  }
+  function solve(axis,count,step,stride){
+    const upper=new Float64Array(axis.length);
+    for(let row=0;row<count;row++)for(let k=0;k<3;k++){
+      const base=row*stride+k;
+      for(let i=0;i<axis.length;i++){
+        const {left,right}=axis[i],p=base+i*step;
+        const diag=1-left-right-(i?left*upper[i-1]:0);
+        upper[i]=right/diag;
+        values[p]=(values[p]-(i?left*values[p-step]:0))/diag;
+      }
+      for(let i=axis.length-2;i>=0;i--){
+        const p=base+i*step;values[p]-=upper[i]*values[p+step];
+      }
+    }
+  }
+  solve(xs,h,3,w*3);solve(ys,w,w*3,3);
+  result.cells.set(new Uint8ClampedArray(values));
+}
+
 /* Port of recover(): image -> {grid, rmse, palette, mapping}.
  * opts: {colorTol, minScale, maxScale, maxColors, rare, bgTol} */
 function recover(image, opts){
@@ -1172,7 +1240,12 @@ function recover(image, opts){
   const maxColors = opts.maxColors || 0;
   const rare = opts.rare !== undefined ? opts.rare : 3;
   const bgTol = (opts.bgTol === undefined || opts.bgTol === null) ? colorTol : opts.bgTol;
-  let exact = exactGrid(image), found = null;
+  let exact = opts.grid || opts.force ? null : exactGrid(image), found = null;
+  if(opts.grid){
+    const grid = {...opts.grid,devX:[0],devY:[0],conf:0};
+    found = {grid,...rectify(image,grid,opts.inner)};
+    if(opts.unmix)unmixCenters(image,grid,found);
+  }
   if (exact && exact.grid.sx === 1){
     found = smearedGrid(image, minScale, maxScale);
     if (found) exact = null;
@@ -1207,7 +1280,7 @@ function analyzeImage(image, opts){
   const sortedY = Float64Array.from(grid.devY).sort();
   return {
     name: opts.name || "dropped.png",
-    sourceW: image.width, sourceH: image.height,
+    sourceW: image.width, sourceH: image.height, x0:grid.x0, y0:grid.y0, manual:!!opts.grid,
     ncols: grid.ncols, nrows: grid.nrows, exact: !!grid.exact,
     cellW: Math.round(grid.sx * 100) / 100,
     cellH: Math.round(grid.sy * 100) / 100,
@@ -1269,7 +1342,7 @@ function exportArtifacts(state, despeckleSize, opts){
 
   const bgMask = transparent !== null
     ? backgroundMask(mapping, nrows, ncols, transparent) : null;
-  const rects = mesh(mapping, nrows, ncols, bgMask);
+  const rects = mesh(mapping, nrows, ncols, bgMask, opts && opts.mesh);
   const regions = connectedRegions(mapping, nrows, ncols);
   const svg = svgString(paletteFlat, rects, ncols, nrows, transparent);
   const pngNative = coloredRGBA(paletteFlat, mapping, nrows, ncols, bgMask);
@@ -1298,7 +1371,7 @@ function exportArtifacts(state, despeckleSize, opts){
 const GridSprite = {
   CLEAR, CLEAN_DEFAULTS, rint, percentile, median,
   edgeProfile, findStrongPeaks, spectrum, pickPeriod, fitLines, snapGrid,
-  detectGrid, exactGrid, smearedGrid, rectify, oklab, buildPalette,
+  gridCandidates, detectGrid, exactGrid, smearedGrid, rectify, oklab, buildPalette,
   paletteCounts, dropUnused, sortPalette, foldRare, reducePalette,
   components, despeckle, clean,
   detectBackground, backgroundMask, absorbBackground, connectedRegions, mesh,

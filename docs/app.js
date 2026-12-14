@@ -8,7 +8,8 @@ let selColor = -1;                // selected palette index (source, shimmer)
 let selection = new Set();        // region selection as "y,x" keys
 const CLEAR_CELL = -1;                 // mapping value of a transparent cell
 let brushColor = null;            // palette index used by brush and fill
-let undoStack = [];
+const histories = new Map();
+let undoStack = [], redoStack = [];
 let dragging = false;
 let lastPaint = null;             // last cell a brush or erase drag painted
 let pickReturn = "brush";          // mode an Alt-pick of a color returns to from Erase
@@ -85,7 +86,8 @@ async function decodeToRGBA(file){
 
 async function analyzeFile(file){
   const img = await decodeToRGBA(file);
-  const d = GridSprite.analyzeImage(img, { name: file.name });
+  const d = await initialAnalysis(img, { name: file.name });
+  d.source = file;
   const sid = newSid();
   sessions[sid] = d;
   d.edited = false;
@@ -143,7 +145,11 @@ function openSession(sid){
   if (!s) return;
   current = sid;
   try { localStorage.setItem("gs-current", sid); } catch (e) {}
-  selection.clear(); selColor = -1; undoStack = []; view.zoom = 0;
+  selection.clear(); selColor = -1;
+  if (!histories.has(sid)) histories.set(sid,[[],[]]);
+  [undoStack,redoStack] = histories.get(sid);
+  brushColor = null; hoverPos = null; view.zoom = 0;
+  studioOpened(s);
   document.querySelectorAll(".fitem").forEach(f =>
     f.classList.toggle("sel", f.dataset.sid === sid));
   $("empty").style.display = "none";
@@ -178,6 +184,9 @@ function sessionChanged(sid){
 
 function updateStats(){
   const s = sessions[current];
+  if(s.fallback){ $("stats").textContent=sessionDims(s)+" approximate grid · review Recover grid";return; }
+  if(s.manual){ $("stats").textContent=sessionDims(s)+" manual grid · "+s.palette.length+" colors";return; }
+  if(s.edited){ $("stats").textContent=sessionDims(s)+" · edited · "+s.palette.length+" colors";return; }
   if (s.exact){
     $("stats").textContent =
       `${s.sourceW}×${s.sourceH} source · clean pixel art read exactly` +
@@ -193,7 +202,7 @@ function updateStats(){
       ? ` · low grid confidence (${s.conf}): check the cells line up` : "");
 }
 
-function updateUndoBtn(){ $("undo").disabled = !undoStack.length || !current; }
+function updateUndoBtn(){ $("redo").disabled = !redoStack.length || !current; $("undo").disabled = !undoStack.length || !current; }
 
 /* ------------------------------------------------------------- rendering */
 
@@ -262,6 +271,7 @@ function renderCanvas(){
       ctx.fillRect(x*scale, y*scale, scale, scale);
     }
   }
+  studioRender(s);
   octx.clearRect(0, 0, o.width, o.height);
   fillPreview = null;
   renderGrid();
@@ -330,6 +340,7 @@ $("reduceBtn").onclick = () => {
   const max = Number($("maxColors").value);
   const used = new Set(s.mapping.flat().filter(v => v !== CLEAR_CELL)).size;
   if (used <= max) { toast(`Already ${used} color${used === 1 ? "" : "s"} in use`); return; }
+  if (s.locks?.length || val("dithering")!=="Nearest") return reduceLocked(s,max);
   const res = GridSprite.reduceColors(s.palette, s.mapping, max);
   snapshot();
   s.palette = res.palette;
@@ -412,7 +423,8 @@ function renderPalette(){
   s.mapping.forEach(row => row.forEach(v => counts[v] = (counts[v]||0)+1));
   const box = $("palette"); box.innerHTML = "";
   const isBg = s.transparent !== null && s.transparent !== undefined;
-  s.palette.forEach((hcol, i) => {
+  paletteOrder(s,counts).forEach(i => {
+    const hcol=s.palette[i];
     const chip = document.createElement("div");
     chip.className = "pchip";
     if (i === selColor) chip.classList.add("selected-src");
@@ -423,7 +435,8 @@ function renderPalette(){
     const n = document.createElement("span");
     n.className = "n"; n.textContent = counts[i]||0;
     chip.appendChild(n);
-    chip.onclick = () => paletteClick(i);
+    chip.classList.toggle("locked",!!s.locks?.includes(hcol));
+    chip.onclick = e => (e.shiftKey || $("lockMode").checked) ? toggleLock(hcol) : paletteClick(i);
     box.appendChild(chip);
   });
   $("pcount").textContent = s.palette.length + " colors";
@@ -431,27 +444,28 @@ function renderPalette(){
 
 /* ------------------------------------------------------------------ edits */
 
-function snapshot(){
-  const s = sessions[current];
-  undoStack.push({mapping: JSON.parse(JSON.stringify(s.mapping)),
-                  palette: [...s.palette],
-                  transparent: s.transparent, transparentOn: s.transparentOn});
-  if (undoStack.length > 100) undoStack.shift();
+function captureState(s){
+  const {bgMask,source,...data}=s;
+  return {...structuredClone(data),source};
+}
+function snapshot(sid=current){
+  if(!histories.has(sid))histories.set(sid,[[],[]]);
+  const [past,future]=histories.get(sid);
+  past.push(captureState(sessions[sid]));
+  future.length=0;
+  let cells=0;
+  for(let i=past.length-1;i>=0;i--){
+    cells+=past[i].ncols*past[i].nrows*(1+(past[i].layers?.length||0));
+    if(i<past.length-1 && (cells>2000000||past.length-i>100)){past.splice(0,i+1);break;}
+  }
   updateUndoBtn();
 }
-
-function undo(){
-  if (!undoStack.length || !current) return;
-  const s = sessions[current];
-  const st = undoStack.pop();
-  sessions[current] = {...s, mapping: st.mapping, palette: st.palette,
-                       transparent: st.transparent, transparentOn: st.transparentOn,
-                       edited: true};
-  selection.clear(); selColor = -1; flash = null;
-  if (brushColor !== null && brushColor >= st.palette.length) brushColor = null;
-  sessionChanged(current);
-  syncBgToggle();
-  renderCanvas(); renderPalette(); updateStats(); updateUndoBtn();
+function undo(redo=false){
+  const [from,to]=redo===true?[redoStack,undoStack]:[undoStack,redoStack];
+  if(!current||!from.length)return;
+  to.push(captureState(sessions[current]));
+  sessions[current]=from.pop();
+  sessionChanged(current);openSession(current);
 }
 
 function paletteClick(i){
@@ -685,6 +699,7 @@ canvasScroll.addEventListener("pointercancel", endPan);
 
 c.addEventListener("pointerdown", ev => {
   if (!current || ev.button > 0) return;
+  if ((mode==="brush"||mode==="erase")&&(!$("size").value||!$("size").checkValidity())){toast("Choose a brush size from 1 to 32");return;}
   const pos = canvasPos(ev); if (!pos) return;
   const [y, x] = pos;
   if (mode === "select"){
@@ -705,7 +720,7 @@ c.addEventListener("pointerdown", ev => {
     if (mode === "brush" && brushColor === null){ toast("Pick a brush color from the palette first"); return; }
     dragging = true;
     c.setPointerCapture(ev.pointerId);
-    snapshot(); paintCell(y, x); lastPaint = pos;
+    snapshot(); startStroke(pos); lastPaint = pos;
   }
   ev.preventDefault();
 });
@@ -717,7 +732,7 @@ c.addEventListener("pointermove", ev => {
     return;
   }
   if (dragging && (mode === "brush" || mode === "erase")){
-    const pos = canvasPos(ev); if (pos) paintLine(lastPaint || pos, pos);
+    const pos = canvasPos(ev); if (pos) moveStroke(lastPaint || pos, pos);
     lastPaint = pos;
     return;
   }
@@ -726,9 +741,9 @@ c.addEventListener("pointermove", ev => {
 });
 
 c.addEventListener("pointerleave", () => { hoverPos = null; });
-c.addEventListener("pointercancel", () => { dragging = false; marquee = null; });
+c.addEventListener("pointercancel", () => { if(dragging&&current){sessionChanged(current);renderCanvas();renderPalette()} dragging = false; marquee = null; });
 window.addEventListener("pointerup", () => {
-  if (dragging && current){ sessionChanged(current); renderPalette(); }
+  if (dragging && current){ sessionChanged(current); renderPalette(); renderCanvas(); }
   dragging = false; marquee = null;
 });
 
@@ -740,7 +755,8 @@ function paintLine([y0, x0], [y1, x1]){
   if (!n) paintCell(y1, x1);
 }
 
-function paintCell(y, x){
+function paintCell(y,x){ stamp(y,x); }
+function paintPoint(y, x){
   const s = sessions[current];
   const color = mode === "erase" ? CLEAR_CELL : brushColor;
   if (s.mapping[y][x] === color) return;
@@ -771,12 +787,14 @@ function clearExports(){
 }
 $("clearExports").onclick = clearExports;
 
-async function exportSession(sid){
-  const s = sessions[sid];
-  const art = GridSprite.exportArtifacts(s, Number($("desp").value));
+async function exportSession(sid, withLinks=true){
+  const s = exportState(sessions[sid],sid);
+  const art = GridSprite.exportArtifacts(s, Number($("desp").value),{mesh:$("meshStyle").value});
+  const indexed=$("indexed").checked;
   const files = await Promise.all(art.files.map(async f => f.rgba
-    ? { name: f.name, type: f.type, bytes: await encodePNG(f.rgba, f.width, f.height) }
+    ? { name: f.name, type: f.type, bytes: await encodePNG(f.rgba, f.width, f.height,indexed) }
     : f));
+  if(!withLinks)return {stats:art.stats,files};
   const links = files.map(f => {
     const blob = bytesToBlob(f);
     return { name: f.name, type: f.type, blob, url: URL.createObjectURL(blob) };
@@ -787,12 +805,12 @@ async function exportSession(sid){
 $("exportBtn").onclick = async () => {
   if (!current) { toast("Open a file first"); return; }
   $("exportBtn").disabled = true;
-  const s = sessions[current];
+  const sid=current, s = sessions[sid];
   try {
-    const d = await exportSession(current);
+    const d = await exportSession(sid);
     clearExports();
     addExportLinks(d, s.name);
-    setFileStatus(current, "ok", sessionDims(s) + " · exported");
+    setFileStatus(sid, "ok", sessionDims(s) + " · exported");
     toast(`Exported (${d.stats.rects} rects, ${d.stats.regions} regions` +
           (d.stats.despeckled ? `, ${d.stats.despeckled} specks cleaned` : "") + ")");
   } catch(e){ toast("Export failed: " + e.message); }
@@ -804,15 +822,21 @@ $("exportAll").onclick = async () => {
   if (!ids.length) { toast("Nothing to export yet — drop an image first"); return; }
   $("exportAll").disabled = true;
   clearExports();
-  for (const sid of ids){
-    try {
-      const d = await exportSession(sid);
-      addExportLinks(d, sessions[sid].name);
-      setFileStatus(sid, "ok", sessionDims(sessions[sid]) + " · exported");
-    } catch(e){ setFileStatus(sid, "err", "export failed"); }
-  }
-  $("exportAll").disabled = false;
-  toast("Exported " + ids.length + " file" + (ids.length > 1 ? "s" : "") + " — downloads started");
+  const entries=[];
+  let done=0;
+  try {
+    for (const [i,sid] of ids.entries()){
+      try {
+        const d=await exportSession(sid,false);
+        entries.push(...d.files.map(f=>({...f,name:(i+1)+"/"+f.name})));
+        setFileStatus(sid,"ok",sessionDims(sessions[sid])+" · exported");
+        done++;
+      } catch(e){ setFileStatus(sid,"err","export failed",e.message); }
+    }
+    if(done)download("gridsprite.zip",makeZip(entries),"application/zip",true);
+    toast("Exported "+done+" of "+ids.length+" files · "+(ids.length-done)+" failed");
+  } catch(e){toast(e.message)}
+  finally { $("exportAll").disabled=false; }
 };
 
 function addExportLinks(d, spriteName){
@@ -896,7 +920,7 @@ applyViewBg();
 
 $("bgchk").onchange = () => {
   if (!current) return;
-  sessions[current].transparentOn = $("bgchk").checked;
+  snapshot(); sessions[current].transparentOn = $("bgchk").checked;
   saveSession(current);
   renderCanvas();
 };
@@ -946,8 +970,10 @@ $("undo").onclick = undo;
 const MODE_KEYS = {b: "brush", f: "fill", e: "erase", i: "pick", m: "select"};
 const ZOOM_KEYS = {"+": 1, "=": 1, "-": -1, "_": -1};
 window.addEventListener("keydown", e => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "z"){
-    e.preventDefault(); undo();
+  if(e.target.closest("input,select,textarea,[contenteditable]"))return;
+  if (studioKey(e))return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z"){
+    e.preventDefault(); undo(e.shiftKey);
     return;
   }
   if (e.metaKey || e.ctrlKey || e.altKey ||
@@ -983,6 +1009,7 @@ window.addEventListener("blur", () => {
 });
 
 $("clearFiles").onclick = () => {
+  studioClear(); histories.clear(); redoStack=[];
   for (const sid in sessions) delete sessions[sid];
   clearSaved();
   current = null; selection.clear(); selColor = -1; undoStack = [];
@@ -1056,9 +1083,10 @@ async function restoreSessions(){
   let last = null;
   try { last = localStorage.getItem("gs-current"); } catch (e) {}
   const open = sessions[last] ? last : saved.length ? saved[saved.length - 1].sid : null;
+  restoreFrames();
   if (open) openSession(open);
 }
-restoreSessions();
+
 
 /* ---------------------------------------------------------------- drop */
 $("drop").onclick = () => $("fileinput").click();
@@ -1079,7 +1107,7 @@ const full = $("dropzone-full");
 window.addEventListener("drop", async e => {
   e.preventDefault(); full.classList.remove("over");
   await handleFiles([...(e.dataTransfer ? e.dataTransfer.files : [])]
-    .filter(f => f.type.startsWith("image/")));
+    .filter(f => f.type.startsWith("image/") || /\.gridsprite$/i.test(f.name)));
 });
 
 async function handleFiles(files){
@@ -1088,6 +1116,7 @@ async function handleFiles(files){
   for (let i = 0; i < files.length; i++){
     const f = files[i];
     try {
+      if(await importSpecial(f)){ fileRow(pendings[i])?.remove(); continue; }
       const sid = await analyzeFile(f);   // returns sessionId
       const s = sessions[sid];
       const row = fileRow(pendings[i]);   // keep original drop order
